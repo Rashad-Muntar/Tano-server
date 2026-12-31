@@ -1,0 +1,50 @@
+#!/var/ossec/framework/python/bin/python3
+"""Forward the selected Wazuh alert on the local Docker webhook network."""
+
+import http.client
+import json
+import sys
+from pathlib import Path
+from uuid import UUID
+
+HOST = "tano-webhook"
+ROUTE = "/api/v1/ingestion/wazuh/alerts"
+HOOK_URL = f"http://{HOST}:8000{ROUTE}"
+TOKEN_PATH = Path("/var/ossec/etc/tano-webhook-token")
+MAX_ALERT_BYTES = 64 * 1024
+
+
+def main() -> int:
+    if len(sys.argv) < 4 or sys.argv[3] != HOOK_URL:
+        print("Tano webhook configuration is invalid", file=sys.stderr)
+        return 1
+
+    connection = http.client.HTTPConnection(HOST, 8000, timeout=5)
+    try:
+        with Path(sys.argv[1]).open("rb") as alert_file:
+            body = alert_file.read(MAX_ALERT_BYTES + 1)
+        if len(body) > MAX_ALERT_BYTES:
+            print("Tano webhook alert exceeds the allowed size", file=sys.stderr)
+            return 1
+        token = TOKEN_PATH.read_text(encoding="ascii").strip()
+        connection.request(
+            "POST", ROUTE, body,
+            {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        if response.status not in (200, 201):
+            print(f"Tano webhook returned HTTP {response.status}", file=sys.stderr)
+            return 1
+        receipt = json.loads(response.read(1024))
+        event_id = UUID(receipt["event_id"])
+        print(f"Tano webhook HTTP {response.status} event_id={event_id}")
+        return 0
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        print("Tano webhook delivery could not be confirmed", file=sys.stderr)
+        return 1
+    finally:
+        connection.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

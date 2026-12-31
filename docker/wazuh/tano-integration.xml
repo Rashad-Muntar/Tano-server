@@ -1,0 +1,8 @@
+<integration>
+  <name>custom-tano</name>
+  <hook_url>http://tano-webhook:8000/api/v1/ingestion/wazuh/alerts</hook_url>
+  <rule_id>100100</rule_id>
+  <alert_format>json</alert_format>
+  <timeout>10</timeout>
+  <retries>1</retries>
+</integration>
