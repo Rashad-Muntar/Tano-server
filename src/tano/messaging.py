@@ -1,0 +1,39 @@
+import os
+from pathlib import Path
+from uuid import UUID
+
+from celery import Celery
+from kombu.exceptions import OperationalError
+from redis.exceptions import RedisError
+
+from tano.modules.ingestion.application.ingest import EventQueueUnavailable
+
+DETECT_EVENT_TASK = "tano.detect_event"
+
+
+def create_broker() -> Celery:
+    try:
+        url = Path(os.environ["TANO_BROKER_URL_FILE"]).read_text(encoding="utf-8").strip()
+    except (KeyError, OSError, UnicodeError):
+        raise RuntimeError("Could not load the local Redis broker settings") from None
+    if not url.startswith("redis://") or "@" not in url:
+        raise RuntimeError("The lab broker requires an authenticated Redis URL")
+
+    broker = Celery("tano", broker=url)
+    broker.conf.update(
+        accept_content=["json"],
+        task_serializer="json",
+        task_ignore_result=True,
+        task_default_queue="tano-detection",
+        broker_connection_max_retries=5,
+        broker_transport_options={"socket_connect_timeout": 2, "socket_timeout": 2},
+        worker_prefetch_multiplier=1,
+    )
+    return broker
+
+
+def enqueue_event(broker: Celery, event_id: UUID) -> None:
+    try:
+        broker.send_task(DETECT_EVENT_TASK, args=[str(event_id)], retry=False)
+    except (OperationalError, RedisError, OSError):
+        raise EventQueueUnavailable from None

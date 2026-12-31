@@ -7,7 +7,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from tano.modules.ingestion.api.routes import MAX_ALERT_BYTES, wazuh_router
-from tano.modules.ingestion.application.ingest import EventStorageUnavailable, IngestionReceipt
+from tano.modules.ingestion.application.ingest import (
+    EventQueueUnavailable, EventStorageUnavailable, IngestionReceipt, ingest_and_schedule,
+)
 
 ROUTE = "/api/v1/ingestion/wazuh/alerts"
 TOKEN = b"a" * 64
@@ -111,3 +113,33 @@ def test_storage_failure_is_correlated_and_does_not_expose_details():
     assert response.json()["error"] == "event_storage_unavailable"
     assert response.json()["correlation_id"] == response.headers["X-Correlation-ID"]
     assert "diagnostic" not in response.text
+
+
+def test_replay_recovers_failed_queue_handoff():
+    writes = []
+    schedules = []
+
+    def save(event, raw):
+        writes.append(raw)
+        return IngestionReceipt(event_id=EVENT_ID, created=len(writes) == 1)
+
+    def schedule(event_id):
+        schedules.append(event_id)
+        assert len(writes) == len(schedules)
+        if len(schedules) == 1:
+            raise EventQueueUnavailable()
+
+    def write(event, raw):
+        return ingest_and_schedule(event, raw, write_event=save, schedule=schedule)
+
+    app = FastAPI()
+    app.include_router(wazuh_router(TOKEN, write))
+    with TestClient(app) as client:
+        first = client.post(ROUTE, content=ALERT.read_bytes(), headers=HEADERS)
+        replay = client.post(ROUTE, content=ALERT.read_bytes(), headers=HEADERS)
+
+    assert first.status_code == 503
+    assert first.json()["error"] == "event_saved_queue_unavailable"
+    assert replay.status_code == 200
+    assert replay.json() == {"event_id": str(EVENT_ID), "created": False}
+    assert schedules == [EVENT_ID, EVENT_ID]

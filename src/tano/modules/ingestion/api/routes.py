@@ -9,7 +9,9 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
 from tano.modules.ingestion.api.schemas import WazuhAlert
-from tano.modules.ingestion.application.ingest import EventStorageUnavailable, EventWriter
+from tano.modules.ingestion.application.ingest import (
+    EventQueueUnavailable, EventStorageUnavailable, EventWriter,
+)
 
 MAX_ALERT_BYTES = 64 * 1024
 logger = logging.getLogger(__name__)
@@ -65,6 +67,8 @@ def wazuh_router(token: bytes, write_event: EventWriter) -> APIRouter:
             receipt = await run_in_threadpool(write_event, alert.normalized(), raw)
         except EventStorageUnavailable:
             return reject(503, "event_storage_unavailable")
+        except EventQueueUnavailable:
+            return reject(503, "event_saved_queue_unavailable")
 
         return JSONResponse(
             AlertReceipt(event_id=receipt.event_id, created=receipt.created).model_dump(mode="json"),

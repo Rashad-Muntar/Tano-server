@@ -17,10 +17,10 @@ Set-Content -LiteralPath .secrets/ingest-password -Value $writer -Encoding ascii
 Set-Content -LiteralPath .secrets/migration-url -Value "postgresql+psycopg://tano:${owner}@db:5432/tano" -Encoding ascii
 Set-Content -LiteralPath .secrets/database-url -Value "postgresql+psycopg://tano_ingest:${writer}@db:5432/tano" -Encoding ascii
 Set-Content -LiteralPath .secrets/wazuh-token -Value $token -Encoding ascii
-docker compose up -d --build --wait
+
 ```
 
-The migration task uses the schema owner. The API role can insert events and read identity columns. A separate database owner is required to inspect raw bytes or maintain the stored rows. The Wazuh bearer token is separate from these database credentials and from agent enrollment. The API and database publish no host ports. HTTP between Wazuh and Tano stays on a private Docker network.
+Before starting Compose, add the [worker and broker secrets](wazuh-correlation.md#start-the-worker-and-broker). The migration task uses the schema owner. The API role can insert events and read identity columns. A separate database owner is required to inspect raw bytes or maintain the stored rows. The Wazuh bearer token is separate from these database credentials and from agent enrollment. The API and database publish no host ports. HTTP between Wazuh and Tano stays on a private Docker network.
 
 ## Deliver and replay a real alert
 
@@ -76,7 +76,7 @@ The replay prints HTTP `200` and the same Tano UUID. The table must still contai
 | Request | `POST /api/v1/ingestion/wazuh/alerts` with `Authorization: Bearer <token>` and `Content-Type: application/json`. Body limit is 64 KiB. |
 | New event | HTTP `201` with `event_id` and `created: true`, after the transaction commits. |
 | Replay | HTTP `200` with the original `event_id` and `created: false`. The first stored bytes and normalized record are preserved. |
-| Rejection | HTTP `401` for missing or invalid credentials, `413` for size, `415` for media type, `422` for malformed or unsupported JSON, and `503` if storage could not be confirmed. Errors carry a correlation ID and omit alert content. |
+| Rejection | HTTP `401` for missing or invalid credentials, `413` for size, `415` for media type, `422` for malformed or unsupported JSON, `503` if storage could not be confirmed, or `503` with `event_saved_queue_unavailable` if the event was stored but publishing could not be confirmed. Errors carry a correlation ID and omit alert content. |
 
 Canonical events store UTC source and manager alert times, a PostgreSQL ingestion time, source identity, asset ID, severity and schema version 1. PostgreSQL timestamps use microsecond precision. The original input bytes preserve the full source timestamp and other Wazuh fields.
 

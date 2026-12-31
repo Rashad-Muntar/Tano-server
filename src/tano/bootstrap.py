@@ -4,11 +4,13 @@ from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
+from tano.messaging import create_broker, enqueue_event
 from tano.modules.ingestion.api.routes import wazuh_router
+from tano.modules.ingestion.application.ingest import ingest_and_schedule
 from tano.modules.ingestion.infrastructure.postgres import store_event
 
 
@@ -20,6 +22,17 @@ def database_url(path: str) -> URL:
     if url.drivername != "postgresql+psycopg" or not url.database:
         raise RuntimeError("PostgreSQL settings must use the psycopg driver and specify a database")
     return url
+
+
+def database_engine(path: str) -> Engine:
+    return create_engine(
+        database_url(path),
+        isolation_level="READ COMMITTED",
+        pool_pre_ping=True,
+        pool_timeout=3,
+        hide_parameters=True,
+        connect_args={"connect_timeout": 3, "options": "-c statement_timeout=10000"},
+    )
 
 
 def configure_ingestion(app: FastAPI) -> None:
@@ -37,12 +50,11 @@ def configure_ingestion(app: FastAPI) -> None:
     if not re.fullmatch(rb"[A-Za-z0-9_-]{32,128}", token):
         raise RuntimeError("Use a Wazuh token with 32–128 URL-safe characters")
 
-    engine = create_engine(
-        database_url(url_file),
-        isolation_level="READ COMMITTED",
-        pool_pre_ping=True,
-        pool_timeout=3,
-        hide_parameters=True,
-        connect_args={"connect_timeout": 3, "options": "-c statement_timeout=10000"},
+    engine = database_engine(url_file)
+    broker = create_broker()
+    write_event = partial(
+        ingest_and_schedule,
+        write_event=partial(store_event, engine),
+        schedule=partial(enqueue_event, broker),
     )
-    app.include_router(wazuh_router(token, partial(store_event, engine)))
+    app.include_router(wazuh_router(token, write_event))
