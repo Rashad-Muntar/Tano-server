@@ -1,0 +1,32 @@
+name: tano-wazuh-lab
+
+services:
+  manager:
+    build: .
+    hostname: tano-wazuh-manager
+    ports:
+      - "127.0.0.1:1514:1514"
+      - "127.0.0.1:1515:1515"
+    volumes:
+      - manager-config:/var/ossec/etc
+      - manager-logs:/var/ossec/logs
+      - manager-queue:/var/ossec/queue
+      - ./manager.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - ./lab-rules.xml:/wazuh-config-mount/etc/tano-rules/lab-rules.xml:ro
+    secrets:
+      - source: enrollment
+        target: /var/ossec/etc/authd.pass
+    healthcheck:
+      test: ["CMD-SHELL", "/var/ossec/bin/wazuh-control status | grep -q 'wazuh-analysisd is running'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+secrets:
+  enrollment:
+    file: .lab/authd.pass
+
+volumes:
+  manager-config:
+  manager-logs:
+  manager-queue:
