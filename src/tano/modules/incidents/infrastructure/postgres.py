@@ -2,12 +2,16 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    Column, Connection, DateTime, ForeignKey, Integer, String, Table,
-    UniqueConstraint, Uuid, func, text,
+    CheckConstraint, Column, Connection, DateTime, Engine, ForeignKey, Integer, String,
+    Table, UniqueConstraint, Uuid, func, select, text,
 )
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from tano.infrastructure.database import metadata
+from tano.modules.incidents.application.lifecycle import IncidentNotFound, IncidentStorageUnavailable
+from tano.modules.incidents.domain.lifecycle import Incident, IncidentCommand, transition
+
 incidents = Table(
     "incidents",
     metadata,
@@ -21,9 +25,16 @@ incidents = Table(
     Column("severity", Integer, nullable=False),
     Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
     Column("updated_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Column("description", String(4000)),
+    Column("assignee_id", String(64)),
+    Column("closed_at", DateTime(timezone=True)),
     UniqueConstraint(
         "source", "asset_id", "rule_id", "window_start",
         name="uq_incidents_correlation_window",
+    ),
+    CheckConstraint(
+        "(status = 'open' AND closed_at IS NULL) OR (status = 'closed' AND closed_at IS NOT NULL)",
+        name="ck_incidents_lifecycle",
     ),
 )
 incident_events = Table(
@@ -31,6 +42,20 @@ incident_events = Table(
     metadata,
     Column("incident_id", Uuid, ForeignKey("incidents.id"), primary_key=True),
     Column("event_id", Uuid, ForeignKey("security_events.id"), primary_key=True),
+)
+incident_mutations = Table(
+    "incident_mutations",
+    metadata,
+    Column("correlation_id", Uuid, primary_key=True),
+    Column("incident_id", Uuid, ForeignKey("incidents.id"), nullable=False),
+    Column("actor_id", String(64), nullable=False),
+    Column("operation", String(24), nullable=False),
+    Column("occurred_at", DateTime(timezone=True), server_default=func.clock_timestamp(), nullable=False),
+)
+lifecycle_columns = (
+    incidents.c.id, incidents.c.title, incidents.c.description, incidents.c.severity,
+    incidents.c.status, incidents.c.assignee_id, incidents.c.created_at,
+    incidents.c.updated_at, incidents.c.closed_at,
 )
 
 
@@ -58,9 +83,59 @@ def link_event(
             constraint="uq_incidents_correlation_window",
             set_={
                 "severity": func.greatest(incidents.c.severity, candidate.excluded.severity),
-                "updated_at": func.now(),
+                "updated_at": func.clock_timestamp(),
             },
+            where=incidents.c.status == "open",
         ).returning(incidents.c.id)
-    ).scalar_one()
+    ).scalar_one_or_none()
+    if incident_id is None:
+        # A closed incident can receive evidence within its window without reopening.
+        incident_id = connection.execute(
+            select(incidents.c.id).where(
+                incidents.c.source == source,
+                incidents.c.asset_id == asset_id,
+                incidents.c.rule_id == rule_id,
+                incidents.c.window_start == window_start,
+            )
+        ).scalar_one()
+
     connection.execute(incident_events.insert().values(incident_id=incident_id, event_id=event_id))
     return incident_id
+
+
+def mutate_incident(
+    engine: Engine,
+    incident_id: UUID,
+    command: IncidentCommand,
+    actor_id: str,
+    correlation_id: UUID,
+) -> Incident:
+    try:
+        with engine.begin() as connection:
+            row = connection.execute(
+                select(*lifecycle_columns).where(incidents.c.id == incident_id).with_for_update()
+            ).mappings().one_or_none()
+            if row is None:
+                raise IncidentNotFound
+
+            incident = Incident(**row)
+            now = max(incident.updated_at, connection.execute(select(func.clock_timestamp())).scalar_one())
+            updated = transition(incident, command, now)
+            connection.execute(incidents.update().where(incidents.c.id == incident_id).values(
+                title=updated.title,
+                description=updated.description,
+                severity=updated.severity,
+                status=updated.status,
+                assignee_id=updated.assignee_id,
+                closed_at=updated.closed_at,
+                updated_at=updated.updated_at,
+            ))
+            connection.execute(incident_mutations.insert().inline().values(
+                correlation_id=correlation_id,
+                incident_id=incident_id,
+                actor_id=actor_id,
+                operation=command.permission,
+            ))
+            return updated
+    except SQLAlchemyError:
+        raise IncidentStorageUnavailable from None
