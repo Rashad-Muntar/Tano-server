@@ -19,7 +19,7 @@ from tano import bootstrap
 from tano.modules.incidents.infrastructure.postgres import incidents
 from tano.modules.playbooks.infrastructure import postgres as playbook_store
 from tano.modules.playbooks.infrastructure.postgres import approvals, response_actions
-from tano.modules.playbooks.infrastructure.simulator import simulated_session_containments
+from tano.modules.playbooks.infrastructure.simulator import simulated_session_containments, verify_demo_session
 
 REQUESTER = {"Authorization": f"Bearer {'a' * 64}"}
 REVIEWER = {"Authorization": f"Bearer {'b' * 64}"}
@@ -205,7 +205,7 @@ def approve(client, route, binding):
     assert response.status_code == 200
 
 
-def test_approved_simulation_executes_once_under_concurrent_replay(executing_lab):
+def test_approved_simulation_executes_and_verifies_once_under_concurrent_replay(executing_lab, monkeypatch):
     client, owner = executing_lab
     incident_route = open_incident(owner)
     receipt, route = request_approval(client, incident_route)
@@ -214,6 +214,19 @@ def test_approved_simulation_executes_once_under_concurrent_replay(executing_lab
     second, second_route = request_approval(client, incident_route)
     approve(client, second_route, second.json()["binding"])
     barrier = Barrier(2, timeout=10)
+    readbacks = []
+
+    def verify_committed_state(connection, incident_id, execution_id):
+        readbacks.append(execution_id)
+        with owner.connect() as observer:
+            assert observer.scalar(select(response_actions.c.status).where(
+                response_actions.c.id == execution_id,
+            )) == "succeeded"
+            assert verify_demo_session(observer, incident_id, execution_id)
+            assert not verify_demo_session(observer, incident_id, uuid4())
+        return verify_demo_session(connection, incident_id, execution_id)
+
+    monkeypatch.setattr(playbook_store, "verify_demo_session", verify_committed_state)
 
     def execute(_):
         barrier.wait()
@@ -225,7 +238,11 @@ def test_approved_simulation_executes_once_under_concurrent_replay(executing_lab
     executed = first.json()
     assert executed == replay.json()
     assert executed["executed_by"] == "executor" and executed["status"] == "succeeded"
-    assert executed["verification_status"] == "unavailable"
+    assert executed["verification_status"] == "verified"
+    assert datetime.fromisoformat(executed["verification_checked_at"]) >= datetime.fromisoformat(
+        executed["finished_at"]
+    )
+    assert readbacks == [UUID(executed["id"])]
 
     second_attempt = client.post(f"{second_route}/execute", headers=EXECUTOR, json={
         "binding": second.json()["binding"],
@@ -243,6 +260,8 @@ def test_approved_simulation_executes_once_under_concurrent_replay(executing_lab
     assert state["state"] == "contained" and state["execution_id"] == action["id"] == UUID(executed["id"])
     assert action["approval_id"] == UUID(receipt.json()["id"])
     assert action["correlation_id"] == UUID(executed["correlation_id"])
+    assert action["verification_status"] == "verified"
+    assert action["verification_checked_at"] == datetime.fromisoformat(executed["verification_checked_at"])
 
 
 def test_execution_blocks_invalid_approvals_and_changes_no_simulator_state(executing_lab, lab):
@@ -352,3 +371,73 @@ def test_simulator_failure_rolls_back_reservation_and_effect(executing_lab, monk
             simulated_session_containments.c.incident_id == incident_id,
         )) is None
     assert client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding}).status_code == 200
+
+
+@pytest.mark.parametrize("expected", ["failed", "unavailable"])
+def test_failed_or_unavailable_readback_is_persisted_and_replayed(executing_lab, monkeypatch, expected):
+    client, owner = executing_lab
+    receipt, route = request_approval(client, open_incident(owner))
+    binding = receipt.json()["binding"]
+    approve(client, route, binding)
+    incident_id = UUID(binding["preconditions"]["incident_id"])
+
+    if expected == "failed":
+        monkeypatch.setattr(playbook_store, "contain_demo_session", lambda *_: None)
+    else:
+        def unavailable(connection, *_):
+            connection.execute(text("SELECT 1 / 0"))
+
+        monkeypatch.setattr(playbook_store, "verify_demo_session", unavailable)
+
+    response = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "succeeded" and result["verification_status"] == expected
+    checked_at = datetime.fromisoformat(result["verification_checked_at"])
+    assert checked_at >= datetime.fromisoformat(result["finished_at"])
+
+    with owner.connect() as connection:
+        action = connection.execute(select(response_actions).where(
+            response_actions.c.incident_id == incident_id,
+        )).mappings().one()
+        assert action["verification_status"] == expected and action["verification_checked_at"] == checked_at
+        assert verify_demo_session(connection, incident_id, action["id"]) == (expected == "unavailable")
+
+    def unexpected_retry(*_):
+        pytest.fail("A recorded verification must be replayed without another state change or read-back.")
+
+    monkeypatch.setattr(playbook_store, "contain_demo_session", unexpected_retry)
+    monkeypatch.setattr(playbook_store, "verify_demo_session", unexpected_retry)
+    replay = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+    assert replay.status_code == 200 and replay.json() == result
+
+
+def test_verification_storage_error_leaves_execution_committed(executing_lab, monkeypatch):
+    client, owner = executing_lab
+    receipt, route = request_approval(client, open_incident(owner))
+    binding = receipt.json()["binding"]
+    approve(client, route, binding)
+    incident_id = UUID(binding["preconditions"]["incident_id"])
+
+    def cannot_record(*_):
+        raise SQLAlchemyError("test verification storage failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(playbook_store, "_verify_once", cannot_record)
+        response = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+    assert response.status_code == 503
+    with owner.connect() as connection:
+        action = connection.execute(select(response_actions).where(
+            response_actions.c.incident_id == incident_id,
+        )).mappings().one()
+        assert action["status"] == "succeeded" and action["verification_status"] == "unavailable"
+        assert action["verification_checked_at"] is None
+        assert verify_demo_session(connection, incident_id, action["id"])
+
+    def unexpected_containment(*_):
+        pytest.fail("Verification recovery must preserve the original execution.")
+
+    monkeypatch.setattr(playbook_store, "contain_demo_session", unexpected_containment)
+    replay = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+    assert replay.status_code == 200
+    assert replay.json()["id"] == str(action["id"]) and replay.json()["verification_status"] == "verified"

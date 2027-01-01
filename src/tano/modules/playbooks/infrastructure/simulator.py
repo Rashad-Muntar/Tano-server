@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, Column, Connection, ForeignKey, String, Table, Uuid
+from sqlalchemy import CheckConstraint, Column, Connection, ForeignKey, String, Table, Uuid, select
 
 from tano.infrastructure.database import metadata
 
@@ -20,3 +20,11 @@ def contain_demo_session(connection: Connection, incident_id: UUID, execution_id
     connection.execute(simulated_session_containments.insert().values(
         incident_id=incident_id, execution_id=execution_id, state="contained",
     ))
+
+
+def verify_demo_session(connection: Connection, incident_id: UUID, execution_id: UUID) -> bool:
+    recorded = connection.execute(
+        select(simulated_session_containments.c.execution_id, simulated_session_containments.c.state)
+        .where(simulated_session_containments.c.incident_id == incident_id)
+    ).one_or_none()
+    return recorded == (execution_id, "contained")

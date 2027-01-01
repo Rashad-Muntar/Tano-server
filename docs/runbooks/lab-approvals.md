@@ -17,7 +17,19 @@ The API returns HTTP 401 for missing or invalid credentials, 403 for missing per
 
 Execution is disabled by default. Set `TANO_SIMULATION_EXECUTION_ENABLED=true` in the Compose environment and recreate the API to enable it. Assign `playbook:execute` explicitly to the intended analyst. The API loads analyst permissions at startup, so recreate it after changing those permissions. Each execution rechecks the reviewer, expiry, binding, and current incident version.
 
-Successful execution changes the incident's synthetic demo session to `contained` in PostgreSQL. The execution reservation, state change, and outcome commit together. A valid replay of the same approval returns the original receipt. A second approval for an already contained incident returns HTTP 409. The receipt identifies the executor and records `verification_status` as `unavailable` pending independent verification.
+Successful execution changes the incident's synthetic demo session to `contained` in PostgreSQL. The execution reservation, state change, and outcome commit together. A second approval for an already contained incident returns HTTP 409.
+
+## Read the verification result
+
+FR-021 reads the committed simulator state in a separate transaction. The receipt preserves the execution outcome and records `verification_checked_at` and one of three verification statuses.
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | The simulator reports the incident's session as contained by this execution. |
+| `failed` | The simulator state is missing or belongs to a different execution. |
+| `unavailable` | The simulator state could not be read, or no verification has been recorded yet. A missing `verification_checked_at` indicates no recorded check. |
+
+A valid replay returns the recorded result. If verification could not be saved, a valid replay checks the committed state without rerunning containment. Review failed and unavailable results before proposing another action.
 
 Apply the migration with `docker compose up -d --build --wait` when deploying to the local lab. Run the contract and unit suite with `uv run --locked pytest -q tests/contract tests/unit`. The integration suite uses the dedicated `tano_test` database.
 

@@ -15,6 +15,7 @@ ExecutionConflictCode = Literal[
 ExecutionPermissionCode = Literal[
     "execution_permission_denied", "simulation_execution_disabled", "approver_permission_invalid",
 ]
+VerificationStatus = Literal["verified", "failed", "unavailable"]
 
 
 class ExecutionRequest(BaseModel):
@@ -32,7 +33,8 @@ class SimulationExecution(BaseModel):
     executed_by: str
     correlation_id: UUID
     status: Literal["succeeded"]
-    verification_status: Literal["unavailable"]
+    verification_status: VerificationStatus
+    verification_checked_at: AwareDatetime | None
     created_at: AwareDatetime
     finished_at: AwareDatetime
 
