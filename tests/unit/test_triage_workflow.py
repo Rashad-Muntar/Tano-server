@@ -1,0 +1,52 @@
+from uuid import uuid4
+
+import pytest
+
+from tano.modules.agents.triage.agent import Evidence, ModelResult, TriageFailed, TriageOutput
+from tano.modules.agents.triage.ollama import local_endpoint
+from tano.modules.investigation.application.workflow import run_triage
+
+
+def example_output(reference):
+    return TriageOutput.model_validate({
+        "summary": "A lab alert was observed.",
+        "evidence_reference": reference,
+        "missing_information": "Host impact",
+        "follow_up": "Review authorized endpoint evidence.",
+    })
+
+
+def test_one_node_resolves_only_scoped_citations_and_marks_uncited_claims():
+    evidence = Evidence(uuid4(), uuid4(), 1, {"severity": 5, "source": "wazuh"})
+    calls = []
+
+    def infer(selected, priority):
+        calls.append((selected, priority))
+        return ModelResult(example_output("E1"), 250, 55, 100)
+
+    report = run_triage((evidence,), infer).report
+    assert calls == [((evidence,), "medium")]
+    assert report["summary"]["evidence_ids"] == [str(evidence.id)]
+    assert report["facts"][0]["event_id"] == str(evidence.event_id)
+    assert report["priority_rationale"]["evidence_ids"] == [str(evidence.id)]
+    assert report["unsupported_conclusions"]
+
+
+def test_out_of_scope_model_reference_is_rejected():
+    evidence = Evidence(uuid4(), uuid4(), 1, {"severity": 5})
+    with pytest.raises(TriageFailed, match="invalid_evidence_reference"):
+        run_triage((evidence,), lambda *_: ModelResult(example_output("E2"), 1, 1, 1))
+
+
+@pytest.mark.parametrize("base", ["https://example.com", "http://localhost:11434/other",
+                                  "http://attacker@localhost:11434", "http://localhost:11434?route=other"])
+def test_ollama_endpoint_does_not_accept_remote_or_rewritten_urls(base):
+    with pytest.raises(ValueError):
+        local_endpoint(base)
+
+
+def test_summary_must_cite_evidence():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        example_output(None)

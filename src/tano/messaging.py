@@ -9,6 +9,7 @@ from redis.exceptions import RedisError
 from tano.modules.ingestion.application.ingest import EventQueueUnavailable
 
 DETECT_EVENT_TASK = "tano.detect_event"
+INVESTIGATE_TASK = "tano.investigate"
 
 
 def create_broker() -> Celery:
@@ -33,7 +34,15 @@ def create_broker() -> Celery:
 
 
 def enqueue_event(broker: Celery, event_id: UUID) -> None:
+    publish(broker, DETECT_EVENT_TASK, event_id)
+
+
+def enqueue_investigation(broker: Celery, identity: UUID) -> None:
+    publish(broker, INVESTIGATE_TASK, identity)
+
+
+def publish(broker: Celery, task: str, identity: UUID) -> None:
     try:
-        broker.send_task(DETECT_EVENT_TASK, args=[str(event_id)], retry=False)
+        broker.send_task(task, args=[str(identity)], retry=False)
     except (OperationalError, RedisError, OSError):
         raise EventQueueUnavailable from None

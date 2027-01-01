@@ -101,6 +101,9 @@ services:
     environment:
       TANO_DATABASE_URL_FILE: /run/secrets/worker_url
       TANO_BROKER_URL_FILE: /run/secrets/broker_url
+      TANO_OLLAMA_URL: http://host.docker.internal:11434
+      LANGSMITH_TRACING: "false"
+      LANGCHAIN_TRACING_V2: "false"
     secrets:
       - worker_url
       - broker_url
@@ -108,6 +111,7 @@ services:
     networks:
       - storage
       - jobs
+      - local-model
 
 secrets:
   postgres_password:
@@ -140,6 +144,8 @@ networks:
     internal: true
   jobs:
     internal: true
+  local-model:
+    driver: bridge
   webhook:
     name: tano-ingestion-webhook
     internal: true
