@@ -3,25 +3,27 @@ import re
 from functools import partial
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from starlette.responses import JSONResponse
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
-from tano.messaging import create_broker, enqueue_event, enqueue_investigation
+from tano.messaging import create_broker, enqueue_event, enqueue_investigation, queue_depth
 from tano.modules.audit.postgres import append_event, persist_denial, read_events
 from tano.modules.audit.routes import audit_router
 from tano.modules.incidents.api.credentials import load_analysts
-from tano.modules.incidents.api.routes import incident_router
-from tano.modules.incidents.infrastructure.postgres import mutate_incident
+from tano.modules.incidents.api.routes import incident_read_router, incident_router
+from tano.modules.incidents.infrastructure.postgres import list_incidents, mutate_incident, read_incident
 from tano.modules.ingestion.api.routes import wazuh_router
 from tano.modules.ingestion.application.ingest import ingest_and_schedule
 from tano.modules.ingestion.infrastructure.postgres import store_event
 from tano.modules.investigation.api.routes import investigation_router
-from tano.modules.investigation.infrastructure.postgres import read_investigation, start_investigation
+from tano.modules.investigation.infrastructure.postgres import dashboard_metrics, read_investigation, start_investigation
 from tano.modules.playbooks.api.routes import approval_router
 from tano.modules.playbooks.infrastructure.postgres import (
-    create_approval, decide_approval, execute_simulation, read_approval,
+    create_approval, decide_approval, execute_simulation, list_approvals, read_approval,
 )
 
 
@@ -86,17 +88,21 @@ def configure_incidents(app: FastAPI) -> None:
     audit_denial = partial(persist_denial, engine)
     app.include_router(audit_router(registry.authenticate, partial(read_events, engine), audit_denial))
     app.include_router(incident_router(registry, partial(mutate_incident, engine, audit=append_event), audit_denial))
+    app.include_router(incident_read_router(
+        registry, partial(list_incidents, engine), partial(read_incident, engine), audit_denial,
+    ))
+    simulation_enabled = os.getenv("TANO_SIMULATION_EXECUTION_ENABLED") == "true"
     app.include_router(approval_router(
         registry.authenticate, partial(create_approval, engine, audit=append_event), partial(read_approval, engine),
         partial(decide_approval, engine, audit=append_event),
         partial(
             execute_simulation, engine,
-            enabled=os.getenv("TANO_SIMULATION_EXECUTION_ENABLED") == "true",
+            enabled=simulation_enabled,
             authorized_approvers=registry.ids_with_permission("approval:decide"),
             audit=append_event,
             audit_failure=audit_denial,
         ),
-        audit_denial,
+        audit_denial, list_requests=partial(list_approvals, engine),
     ))
     broker = create_broker()
     app.include_router(investigation_router(
@@ -104,3 +110,19 @@ def configure_incidents(app: FastAPI) -> None:
         partial(read_investigation, engine), partial(enqueue_investigation, broker),
         audit_denial,
     ))
+
+    @app.get("/api/v1/dashboard-health")
+    def dashboard_health(request: Request) -> JSONResponse:
+        actor = registry.authenticate(request.headers.getlist("authorization"))
+        if actor is None:
+            raise HTTPException(401, "unauthorized", headers={"WWW-Authenticate": "Bearer"})
+        if not actor.permissions.intersection({"incident:read", "approval:decide", "audit:read"}):
+            raise HTTPException(403, "dashboard_permission_denied")
+        depth = queue_depth(broker)
+        status = {
+            **dashboard_metrics(engine),
+            "redis": "reachable" if depth is not None else "unavailable",
+            "queue_depth": depth,
+            "simulation_enabled": simulation_enabled,
+        }
+        return JSONResponse(jsonable_encoder(status), headers={"Cache-Control": "no-store"})

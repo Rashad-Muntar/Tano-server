@@ -20,6 +20,7 @@ from tano.modules.agents.triage.agent import ModelResult, TriageOutput
 from tano.modules.audit.postgres import append_event, audit_events
 from tano.modules.incidents.infrastructure.postgres import incident_events
 from tano.modules.incidents.infrastructure.postgres import incidents
+from tano.modules.ingestion.infrastructure.postgres import security_events
 from tano.modules.playbooks.infrastructure import postgres as playbook_store
 from tano.modules.playbooks.infrastructure.postgres import approvals, response_actions
 from tano.modules.playbooks.infrastructure.simulator import simulated_session_containments, verify_demo_session
@@ -47,10 +48,10 @@ def lab(tmp_path, monkeypatch):
     analyst_settings = tmp_path / "analysts.json"
     analyst_settings.write_text(json.dumps({"analysts": [
         {"id": "requester", "token": "a" * 64, "permissions": [
-            "approval:request", "approval:decide", "incident:close", "incident:update", "investigation:start",
+            "approval:request", "approval:decide", "incident:read", "incident:close", "incident:update", "investigation:start",
         ]},
         {"id": "reviewer", "token": "b" * 64, "permissions": ["approval:decide"]},
-        {"id": "reader", "token": "c" * 64, "permissions": ["investigation:read"]},
+        {"id": "reader", "token": "c" * 64, "permissions": ["investigation:read", "approval:request"]},
         {"id": "executor", "token": "d" * 64, "permissions": ["playbook:execute"]},
         {"id": "auditor", "token": "e" * 64, "permissions": ["audit:read"]},
     ]}), encoding="utf-8")
@@ -83,6 +84,46 @@ def open_incident(owner):
             window_start=func.clock_timestamp(), title="Synthetic approval test", severity=5,
         ))
     return f"/api/v1/incidents/{identity}"
+
+
+def test_dashboard_reads_normalized_events_and_scoped_approval_history(lab):
+    client, owner, _ = lab
+    incident_route = open_incident(owner)
+    incident_id = UUID(incident_route.rsplit("/", 1)[1])
+    event_id = uuid4()
+    with owner.begin() as connection:
+        asset_id = connection.scalar(select(incidents.c.asset_id).where(incidents.c.id == incident_id))
+        connection.execute(security_events.insert().values(
+            id=event_id, source="wazuh", source_event_id=str(event_id), event_type="windows.application",
+            occurred_at=func.clock_timestamp(), source_alert_at=func.clock_timestamp(), asset_id=asset_id,
+            severity=5, schema_version=1, normalized_fields={"rule_id": "100100", "message": "unlisted"},
+            raw_payload=b"private fixture payload",
+        ))
+        connection.execute(incident_events.insert().values(incident_id=incident_id, event_id=event_id))
+
+    listing = client.get("/api/v1/incidents", params={"asset_id": asset_id, "severity": 5, "status": "open"}, headers=REQUESTER)
+    assert listing.status_code == 200
+    assert [row["id"] for row in listing.json()["incidents"]] == [str(incident_id)]
+    detail = client.get(incident_route, headers=REQUESTER)
+    assert detail.status_code == 200
+    assert detail.json()["evidence"][0]["id"] == str(event_id)
+    assert detail.json()["evidence"][0]["rule_id"] == "100100"
+    assert "private fixture payload" not in detail.text and "unlisted" not in detail.text
+
+    receipt, route = request_approval(client, incident_route)
+    approval_id = receipt.json()["id"]
+    history = "/api/v1/approvals"
+    scoped = client.get(history, headers=READER)
+    assert scoped.status_code == 200
+    assert approval_id not in {row["id"] for row in scoped.json()["approvals"]}
+    entry = next(row for row in client.get(history, headers=REVIEWER).json()["approvals"] if row["id"] == approval_id)
+    assert entry["status"] == "pending" and entry["execution"] is None
+    response = client.post(route + "/decision", headers=REVIEWER, json={
+        "decision": "rejected", "binding": entry["binding"],
+    })
+    assert response.status_code == 200
+    entry = next(row for row in client.get(history, headers=REVIEWER).json()["approvals"] if row["id"] == approval_id)
+    assert entry["status"] == "rejected" and entry["decided_by"] == "reviewer"
 
 
 def request_approval(client, incident_route):

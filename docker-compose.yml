@@ -79,10 +79,13 @@ services:
       - analysts
       - incident_database_url
       - broker_url
+    ports:
+      - "127.0.0.1:${TANO_DASHBOARD_PORT:-8080}:8000"
     command: [".venv/bin/uvicorn", "tano.main:app", "--host", "0.0.0.0", "--port", "8000"]
     networks:
       storage:
       jobs:
+      dashboard:
       webhook:
         aliases:
           - tano-webhook
@@ -141,6 +144,10 @@ secrets:
     file: .secrets/redis.conf
 
 networks:
+  dashboard:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
   storage:
     internal: true
   jobs:

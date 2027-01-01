@@ -60,6 +60,58 @@ lifecycle_columns = (
 )
 
 
+summary_columns = (*lifecycle_columns, incidents.c.source, incidents.c.asset_id, incidents.c.rule_id, incidents.c.window_start)
+
+
+def list_incidents(
+    engine: Engine, *, source: str | None, asset_id: str | None, severity: int | None,
+    status: str | None, since: datetime | None, until: datetime | None, limit: int, offset: int,
+) -> dict:
+    query = select(*summary_columns)
+    for column, value in (
+        (incidents.c.source, source), (incidents.c.asset_id, asset_id),
+        (incidents.c.severity, severity), (incidents.c.status, status),
+    ):
+        if value is not None:
+            query = query.where(column == value)
+    if since is not None:
+        query = query.where(incidents.c.window_start >= since)
+    if until is not None:
+        query = query.where(incidents.c.window_start <= until)
+    query = query.order_by(incidents.c.window_start.desc(), incidents.c.id.desc()).offset(offset).limit(limit + 1)
+    try:
+        with engine.connect() as connection:
+            rows = connection.execute(query).mappings().all()
+            return {"incidents": [dict(row) for row in rows[:limit]], "has_more": len(rows) > limit}
+    except SQLAlchemyError:
+        raise IncidentStorageUnavailable from None
+
+
+def read_incident(engine: Engine, incident_id: UUID, offset: int = 0) -> dict:
+    try:
+        with engine.connect() as connection:
+            row = connection.execute(
+                select(*summary_columns).where(incidents.c.id == incident_id)
+            ).mappings().one_or_none()
+            if row is None:
+                raise IncidentNotFound
+            events = metadata.tables["security_events"]
+            evidence = connection.execute(
+                select(
+                    events.c.id, events.c.source, events.c.severity, events.c.occurred_at,
+                    *(events.c.normalized_fields[key].astext.label(key) for key in (
+                        "agent_name", "rule_id", "provider", "channel", "windows_event_id",
+                    )),
+                )
+                .select_from(incident_events.join(events, incident_events.c.event_id == events.c.id))
+                .where(incident_events.c.incident_id == incident_id)
+                .order_by(events.c.occurred_at, events.c.id).offset(offset).limit(51)
+            ).mappings().all()
+            return {**row, "evidence": [dict(item) for item in evidence[:50]], "has_more_evidence": len(evidence) > 50}
+    except SQLAlchemyError:
+        raise IncidentStorageUnavailable from None
+
+
 def link_event(
     connection: Connection,
     *,
