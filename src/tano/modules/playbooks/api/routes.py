@@ -33,11 +33,12 @@ def approval_router(
     execute: Callable[[UUID, ExecutionRequest, Analyst, UUID], SimulationExecution],
     audit_denial: AuditSink | None = None,
     *, list_requests: Callable[[str | None, int], dict] | None = None,
+    reconcile: Callable[[UUID, ExecutionRequest, Analyst, UUID], SimulationExecution] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
 
     async def handle(
-        request: Request, resource_id: str, operation: Literal["create", "read", "decide", "execute"],
+        request: Request, resource_id: str, operation: Literal["create", "read", "decide", "execute", "reconcile"],
     ) -> JSONResponse:
         trace = uuid4()
         headers = {"X-Correlation-ID": str(trace)}
@@ -45,7 +46,7 @@ def approval_router(
         identity = None
         permission = {
             "create": "approval:request", "read": "approval:decide",
-            "decide": "approval:decide", "execute": "playbook:execute",
+            "decide": "approval:decide", "execute": "playbook:execute", "reconcile": "playbook:execute",
         }[operation]
 
         async def reject(status: int, error: str) -> JSONResponse:
@@ -55,7 +56,7 @@ def approval_router(
             )
             audit_action: AuditAction = {
                 "create": "approval.request", "read": "approval.read",
-                "decide": "approval.decide", "execute": "response.execute",
+                "decide": "approval.decide", "execute": "response.execute", "reconcile": "response.reconcile",
             }[operation]
             await run_in_threadpool(
                 record_denial, audit_denial, "analyst" if actor else "anonymous", actor.id if actor else "anonymous",
@@ -69,14 +70,14 @@ def approval_router(
             headers["WWW-Authenticate"] = "Bearer"
             return await reject(401, "unauthorized")
         if permission not in actor.permissions:
-            error = "execution_permission_denied" if operation == "execute" else "approval_permission_denied"
+            error = "execution_permission_denied" if permission == "playbook:execute" else "approval_permission_denied"
             return await reject(403, error)
         try:
             identity = UUID(resource_id)
         except ValueError:
             return await reject(422, "invalid_incident_id" if operation == "create" else "invalid_approval_id")
 
-        if operation in ("decide", "execute"):
+        if operation in ("decide", "execute", "reconcile"):
             media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if media_type != "application/json":
                 return await reject(415, "unsupported_media_type")
@@ -108,7 +109,10 @@ def approval_router(
                     execution_request = ExecutionRequest.model_validate_json(body)
                 except ValidationError:
                     return await reject(422, "invalid_execution_request")
-                execution = await run_in_threadpool(execute, identity, execution_request, actor, trace)
+                action = reconcile if operation == "reconcile" else execute
+                if action is None:
+                    return await reject(404, "reconciliation_unavailable")
+                execution = await run_in_threadpool(action, identity, execution_request, actor, trace)
                 return JSONResponse(execution.model_dump(mode="json"), headers=headers)
         except ApprovalPermissionDenied:
             return await reject(403, "approval_permission_denied")
@@ -163,5 +167,10 @@ def approval_router(
     @router.post("/approvals/{approval_id}/execute")
     async def run_simulator(request: Request, approval_id: str) -> JSONResponse:
         return await handle(request, approval_id, "execute")
+
+    if reconcile is not None:
+        @router.post("/approvals/{approval_id}/reconcile")
+        async def reconcile_action(request: Request, approval_id: str) -> JSONResponse:
+            return await handle(request, approval_id, "reconcile")
 
     return router

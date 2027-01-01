@@ -35,6 +35,7 @@ export type Report = {
 }
 export type Investigation = {
   id: string; status: 'queued' | 'running' | 'completed' | 'failed'; report: Report | null; error: string | null
+  retryable: boolean; prior_failure: string | null
   model: string; started_at: string | null; finished_at: string | null; elapsed_ms: number | null
 }
 export type Binding = {
@@ -44,7 +45,7 @@ export type Binding = {
 export type Approval = {
   id: string; binding: Binding; status: string; requested_by: string; decided_by: string | null; decision: string | null
   rationale: string; expected_impact: string; created_at: string; expires_at: string; decided_at: string | null
-  execution: { executed_by: string; finished_at: string; verification_status: string; execution_correlation_id: string } | null
+  execution: { execution_status: "running" | "succeeded"; executed_by: string; finished_at: string | null; verification_status: string; execution_correlation_id: string } | null
 }
 export type AuditEntry = {
   id: string; occurred_at: string; actor_id: string; actor_type: string; action: string; outcome: string

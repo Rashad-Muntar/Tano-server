@@ -1,4 +1,5 @@
-from datetime import UTC
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -13,7 +14,7 @@ from tano.modules.agents.evidence import MAX_EVIDENCE, Evidence
 from tano.modules.agents.triage.ollama import MODEL
 from tano.modules.audit.application import AuditOutcome, AuditWriter, emit
 from tano.modules.investigation.application.workflow import (
-    Investigation, InvestigationIneligible, InvestigationNotFound, InvestigationUnavailable, TriageReport,
+    Investigation, InvestigationIneligible, InvestigationNotFound, InvestigationRetryConflict, InvestigationUnavailable, TriageReport,
 )
 
 
@@ -31,6 +32,7 @@ investigations = Table(
     Column("finished_at", DateTime(timezone=True)),
     Column("report", JSONB),
     Column("error", String(64)),
+    Column("prior_failure", String(64)),
     Column("input_tokens", Integer),
     Column("output_tokens", Integer),
     Column("elapsed_ms", Integer),
@@ -55,6 +57,9 @@ investigation_evidence = Table(
 view_columns = tuple(
     column for column in investigations.c if column.name not in {"requested_by", "correlation_id"}
 )
+
+
+RUN_LEASE = timedelta(seconds=120)
 
 
 def dashboard_metrics(engine: Engine) -> dict:
@@ -88,11 +93,13 @@ def read_investigation(engine: Engine, incident_id: UUID) -> Investigation:
     try:
         with engine.connect() as connection:
             row = connection.execute(
-                select(*view_columns).where(investigations.c.incident_id == incident_id)
+                select(*view_columns, func.clock_timestamp().label("observed_at"))
+                .where(investigations.c.incident_id == incident_id)
             ).mappings().one_or_none()
             if row is None:
                 raise InvestigationNotFound
-            return Investigation(**row)
+            run = Investigation(**{column.key: row[column.key] for column in view_columns})
+            return visible_run(run, row["observed_at"])
     except SQLAlchemyError:
         raise InvestigationUnavailable from None
 
@@ -165,23 +172,71 @@ def start_investigation(
         raise InvestigationUnavailable from None
 
 
+def visible_run(run: Investigation, now: datetime) -> Investigation:
+    if run.status == "running" and run.started_at is not None and now - run.started_at >= RUN_LEASE:
+        return replace(run, status="failed", error="worker_interrupted")
+    return run
+
+
+def retry_investigation(
+    engine: Engine, incident_id: UUID, actor: str, trace: UUID, *, audit: AuditWriter | None = None,
+) -> Investigation:
+    incidents = metadata.tables["incidents"]
+    try:
+        with engine.begin() as connection:
+            status = connection.scalar(
+                select(incidents.c.status).where(incidents.c.id == incident_id).with_for_update()
+            )
+            if status is None:
+                raise InvestigationNotFound
+            row = connection.execute(
+                select(*view_columns, investigations.c.correlation_id)
+                .where(investigations.c.incident_id == incident_id).with_for_update()
+            ).mappings().one_or_none()
+            if row is None:
+                raise InvestigationNotFound
+            if status != "open":
+                raise InvestigationIneligible
+
+            now = connection.scalar(select(func.clock_timestamp()))
+            persisted = Investigation(**{column.key: row[column.key] for column in view_columns})
+            run = visible_run(persisted, now)
+            if run.prior_failure is not None and run.status in {"queued", "running", "completed"}:
+                emit(audit, connection, "analyst", actor, "investigation.retry", "investigation", run.id, trace, "replayed")
+                return run
+            if not run.retryable:
+                raise InvestigationRetryConflict
+            if persisted.status == "running":
+                emit(audit, connection, "service", "worker", "investigation.run", "investigation",
+                     run.id, row["correlation_id"], "failed")
+            updated = connection.execute(
+                investigations.update().where(investigations.c.id == run.id)
+                .values(status="queued", error=None, prior_failure=run.error, started_at=None, finished_at=None)
+                .returning(*view_columns)
+            ).mappings().one()
+            emit(audit, connection, "analyst", actor, "investigation.retry", "investigation", run.id, trace, "accepted")
+            return Investigation(**updated)
+    except SQLAlchemyError:
+        raise InvestigationUnavailable from None
+
+
 def claim_investigation(
     engine: Engine, identity: UUID, *, audit: AuditWriter | None = None,
-) -> tuple[Evidence, ...] | None:
+) -> tuple[datetime, tuple[Evidence, ...]] | None:
     with engine.begin() as connection:
         claimed = connection.execute(
             investigations.update()
             .where(investigations.c.id == identity, investigations.c.status == "queued")
             .values(status="running", started_at=func.clock_timestamp())
-            .returning(investigations.c.correlation_id)
-        ).scalar_one_or_none()
+            .returning(investigations.c.correlation_id, investigations.c.started_at)
+        ).one_or_none()
         if claimed is None:
             interrupted = connection.execute(
                 investigations.update()
                 .where(
                     investigations.c.id == identity,
                     investigations.c.status == "running",
-                    investigations.c.started_at < func.clock_timestamp() - text("interval '75 seconds'"),
+                    investigations.c.started_at <= func.clock_timestamp() - RUN_LEASE,
                 )
                 .values(status="failed", error="worker_interrupted", finished_at=func.clock_timestamp())
                 .returning(investigations.c.correlation_id)
@@ -193,10 +248,10 @@ def claim_investigation(
 
         evidence = _read_scoped_logs(connection, identity)
         emit(audit, connection, "service", "worker", "investigation.run", "investigation",
-             identity, claimed, "started")
+             identity, claimed.correlation_id, "started")
         emit(audit, connection, "service", "worker", "tool.evidence_read", "investigation",
-             identity, claimed, "succeeded")
-        return evidence
+             identity, claimed.correlation_id, "succeeded")
+        return claimed.started_at, evidence
 
 
 def _read_scoped_logs(connection: Connection, investigation_id: UUID) -> tuple[Evidence, ...]:
@@ -213,7 +268,7 @@ def _read_scoped_logs(connection: Connection, investigation_id: UUID) -> tuple[E
 
 
 def finish_investigation(
-    engine: Engine, identity: UUID, result: TriageReport | None = None, error: str | None = None,
+    engine: Engine, identity: UUID, started_at: datetime, result: TriageReport | None = None, error: str | None = None,
     *, audit: AuditWriter | None = None,
 ) -> None:
     values = {"status": "failed", "error": error} if result is None else {
@@ -224,7 +279,10 @@ def finish_investigation(
     with engine.begin() as connection:
         correlation_id = connection.execute(
             investigations.update()
-            .where(investigations.c.id == identity, investigations.c.status == "running")
+            .where(
+                investigations.c.id == identity, investigations.c.status == "running",
+                investigations.c.started_at == started_at,
+            )
             .values(finished_at=func.clock_timestamp(), **values)
             .returning(investigations.c.correlation_id)
         ).scalar_one_or_none()
@@ -233,10 +291,13 @@ def finish_investigation(
                  identity, correlation_id, "succeeded" if result is not None else "failed")
 
 
-def audit_model_use(engine: Engine, identity: UUID, outcome: AuditOutcome, audit: AuditWriter) -> None:
+def audit_model_use(
+    engine: Engine, identity: UUID, started_at: datetime, outcome: AuditOutcome, audit: AuditWriter,
+) -> None:
     with engine.begin() as connection:
         correlation_id = connection.scalar(select(investigations.c.correlation_id).where(
-            investigations.c.id == identity,
+            investigations.c.id == identity, investigations.c.started_at == started_at,
+            investigations.c.status == "running",
         ))
         if correlation_id is not None:
             emit(audit, connection, "service", "worker", "tool.ollama", "investigation",

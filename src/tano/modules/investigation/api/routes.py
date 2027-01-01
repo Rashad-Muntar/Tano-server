@@ -10,7 +10,7 @@ from tano.modules.audit.application import AuditSink, record_denial
 from tano.modules.incidents.application.lifecycle import Analyst, AnalystPermission
 from tano.modules.ingestion.application.ingest import EventQueueUnavailable
 from tano.modules.investigation.application.workflow import (
-    Investigation, InvestigationIneligible, InvestigationNotFound, InvestigationUnavailable,
+    Investigation, InvestigationIneligible, InvestigationNotFound, InvestigationRetryConflict, InvestigationUnavailable,
 )
 
 logger = logging.getLogger(__name__)
@@ -22,10 +22,11 @@ def investigation_router(
     read: Callable[[UUID], Investigation],
     schedule: Callable[[UUID], None],
     audit_denial: AuditSink | None = None,
+    *, retry: Callable[[UUID, str, UUID], Investigation] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/incidents")
 
-    def handle(request: Request, incident_id: str, permission: AnalystPermission) -> JSONResponse:
+    def handle(request: Request, incident_id: str, permission: AnalystPermission, *, recover: bool = False) -> JSONResponse:
         trace = uuid4()
         headers = {"X-Correlation-ID": str(trace)}
         actor = authenticate(request.headers.getlist("authorization"))
@@ -38,7 +39,7 @@ def investigation_router(
             )
             record_denial(
                 audit_denial, "analyst" if actor else "anonymous", actor.id if actor else "anonymous",
-                permission, "incident", identity, trace, status,
+                "investigation.retry" if recover else permission, "incident", identity, trace, status,
             )
             return JSONResponse(
                 {"error": error, "correlation_id": str(trace)}, status_code=status, headers=headers,
@@ -57,9 +58,12 @@ def investigation_router(
         try:
             if permission == "investigation:read":
                 run = read(identity)
-                return JSONResponse(jsonable_encoder(run), headers=headers)
+                return JSONResponse({**jsonable_encoder(run), "retryable": run.retryable}, headers=headers)
 
-            run = start(identity, actor.id, trace)
+            operation = retry if recover else start
+            if operation is None:
+                return reject(404, "recovery_unavailable")
+            run = operation(identity, actor.id, trace)
             receipt = {"id": str(run.id), "incident_id": str(run.incident_id), "status": run.status}
             if run.status in {"queued", "running"}:
                 schedule(run.id)
@@ -69,6 +73,8 @@ def investigation_router(
             return reject(404, "investigation_not_found")
         except InvestigationIneligible:
             return reject(409, "incident_not_eligible")
+        except InvestigationRetryConflict:
+            return reject(409, "investigation_not_retryable")
         except InvestigationUnavailable:
             return reject(503, "investigation_storage_unavailable")
         except EventQueueUnavailable:
@@ -77,6 +83,11 @@ def investigation_router(
     @router.post("/{incident_id}/investigations")
     def request_investigation(request: Request, incident_id: str) -> JSONResponse:
         return handle(request, incident_id, "investigation:start")
+
+    if retry is not None:
+        @router.post("/{incident_id}/investigations/retry")
+        def recover_investigation(request: Request, incident_id: str) -> JSONResponse:
+            return handle(request, incident_id, "investigation:start", recover=True)
 
     @router.get("/{incident_id}/investigations")
     def get_investigation(request: Request, incident_id: str) -> JSONResponse:

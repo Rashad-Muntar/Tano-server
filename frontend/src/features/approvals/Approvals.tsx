@@ -21,7 +21,7 @@ export function Approvals({ api, session, enabled, showIncident, showAudit }: {
         : <div className="table-wrap"><table><thead><tr><th>Request</th><th>Requested by</th><th>Status</th><th>Expires</th><th>Verification</th></tr></thead>
           <tbody>{list.data.approvals.map(row => <tr key={row.id} className={row.id === selected ? 'selected' : ''}>
             <td><button className="link" onClick={() => select(row.id)}>{row.binding.target}<small>{row.id}</small></button></td>
-            <td>{row.requested_by}</td><td><Badge value={row.status} /></td><td>{utc(row.expires_at)}</td><td>{row.execution ? <Badge value={row.execution.verification_status} /> : '—'}</td>
+            <td>{row.requested_by}</td><td><Badge value={row.status} /></td><td>{utc(row.expires_at)}</td><td>{row.execution ? <Badge value={row.execution.execution_status === 'running' ? 'outcome unknown' : row.execution.verification_status} /> : '—'}</td>
           </tr>)}</tbody></table></div>}
       <Pager offset={offset} more={list?.data?.has_more} change={next => { setOffset(next); select('') }} />
     </div>
@@ -41,14 +41,15 @@ function ApprovalDetails({ api, item, canDecide, canExecute, enabled, refresh, s
   const [error, setError] = useState('')
   const binding = item.binding
 
-  async function submit(operation: 'approved' | 'rejected' | 'execute') {
+  async function submit(operation: 'approved' | 'rejected' | 'execute' | 'reconcile') {
     setBusy(true)
     setError('')
     setMessage('')
     try {
-      const command = operation === 'execute' ? { binding } : { decision: operation, binding }
-      await api('/approvals/' + item.id + (operation === 'execute' ? '/execute' : '/decision'), { method: 'POST', body: command })
-      setMessage(operation === 'execute' ? 'Simulator execution recorded.' : 'Decision recorded.')
+      const decision = operation === 'approved' || operation === 'rejected'
+      const command = decision ? { decision: operation, binding } : { binding }
+      await api('/approvals/' + item.id + '/' + (decision ? 'decision' : operation), { method: 'POST', body: command })
+      setMessage(decision ? 'Decision recorded.' : operation === 'reconcile' ? 'Verification checked.' : 'Simulator execution recorded.')
     } catch (failure) {
       setError(describeError(failure))
     } finally {
@@ -79,7 +80,12 @@ function ApprovalDetails({ api, item, canDecide, canExecute, enabled, refresh, s
       <button className="primary" disabled={busy || !enabled} onClick={() => void submit('execute')}>Run simulator</button>
       {!enabled && <span>Simulator execution is disabled.</span>}
     </div>}
-    {item.execution && <div className="execution"><h3>Action outcome</h3><p>Executed by {item.execution.executed_by} · {utc(item.execution.finished_at)} · <Badge value={item.execution.verification_status} /></p>
+    {canExecute && (item.decision === 'approved' && !item.execution || item.execution?.verification_status === 'unavailable') &&
+      <button disabled={busy} onClick={() => void submit('reconcile')}>Check recorded outcome</button>}
+    {item.execution && <div className="execution"><h3>Action outcome</h3>
+      {item.execution.execution_status === 'running'
+        ? <Notice error>Outcome unknown. Hold for manual reconciliation.</Notice>
+        : <p>Executed by {item.execution.executed_by} · {utc(item.execution.finished_at)} · <Badge value={item.execution.verification_status} /></p>}
       {canReadAudit && <button onClick={() => showAudit(item.execution!.execution_correlation_id)}>View execution audit</button>}</div>}
     {message && <Notice>{message}</Notice>}{error && <Notice error>{error}</Notice>}
   </section>

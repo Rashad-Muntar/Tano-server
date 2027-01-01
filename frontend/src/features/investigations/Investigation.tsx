@@ -20,7 +20,7 @@ export function Investigations({ api, id, canStart }: { api: Api; id: string; ca
     setBusy(true)
     setError('')
     try {
-      await api(path, { method: 'POST' })
+      await api(run?.retryable ? path + '/retry' : path, { method: 'POST' })
     } catch (failure) {
       setError(describeError(failure))
     } finally {
@@ -39,9 +39,10 @@ export function Investigations({ api, id, canStart }: { api: Api; id: string; ca
             {run.elapsed_ms !== null && ' · Model latency ' + run.elapsed_ms + ' ms'}</p>
           {pending(run) && <Notice>{run.status === 'queued' ? 'Waiting for the worker.' : 'Analyzing stored evidence.'}</Notice>}
           {run.error && <Notice error>{run.error.replaceAll('_', ' ')}</Notice>}
+          {run.prior_failure && <p>Previous attempt failed: {run.prior_failure.replaceAll('_', ' ')}.</p>}
         </>}
-      {canStart && (read?.missing || run?.status === 'queued') &&
-        <button className="primary" disabled={busy} onClick={() => void start()}>{run ? 'Requeue investigation' : 'Start investigation'}</button>}
+      {canStart && (read?.missing || run?.status === 'queued' || run?.retryable) &&
+        <button className="primary" disabled={busy} onClick={() => void start()}>{run?.retryable ? 'Retry investigation' : run ? 'Requeue investigation' : 'Start investigation'}</button>}
       {error && <Notice error>{error}</Notice>}
     </section>}
     {run?.report && <InvestigationReport report={run.report} />}
