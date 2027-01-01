@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from tano.infrastructure.database import metadata
+from tano.modules.audit.application import AuditWriter, emit
 from tano.modules.incidents.application.lifecycle import IncidentNotFound, IncidentStorageUnavailable
 from tano.modules.incidents.domain.lifecycle import Incident, IncidentCommand, transition
 
@@ -68,9 +69,12 @@ def link_event(
     rule_id: str,
     window_start: datetime,
     severity: int,
+    correlation_id: UUID | None = None,
+    audit: AuditWriter | None = None,
 ) -> UUID:
+    candidate_id = uuid4()
     candidate = insert(incidents).values(
-        id=uuid4(),
+        id=candidate_id,
         source=source,
         asset_id=asset_id,
         rule_id=rule_id,
@@ -100,6 +104,11 @@ def link_event(
         ).scalar_one()
 
     connection.execute(incident_events.insert().values(incident_id=incident_id, event_id=event_id))
+    if incident_id == candidate_id:
+        emit(audit, connection, "service", "worker", "incident.open", "incident",
+             incident_id, correlation_id or event_id, "succeeded")
+    emit(audit, connection, "service", "worker", "incident.link", "incident",
+         incident_id, correlation_id or event_id, "succeeded")
     return incident_id
 
 
@@ -109,6 +118,8 @@ def mutate_incident(
     command: IncidentCommand,
     actor_id: str,
     correlation_id: UUID,
+    *,
+    audit: AuditWriter | None = None,
 ) -> Incident:
     try:
         with engine.begin() as connection:
@@ -136,6 +147,8 @@ def mutate_incident(
                 actor_id=actor_id,
                 operation=command.permission,
             ))
+            emit(audit, connection, "analyst", actor_id, command.permission, "incident",
+                 incident_id, correlation_id, "succeeded")
             return updated
     except SQLAlchemyError:
         raise IncidentStorageUnavailable from None

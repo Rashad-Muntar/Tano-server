@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.encoders import jsonable_encoder
 from starlette.responses import JSONResponse
 
+from tano.modules.audit.application import AuditSink, record_denial
 from tano.modules.incidents.application.lifecycle import Analyst, AnalystPermission
 from tano.modules.ingestion.application.ingest import EventQueueUnavailable
 from tano.modules.investigation.application.workflow import (
@@ -20,6 +21,7 @@ def investigation_router(
     start: Callable[[UUID, str, UUID], Investigation],
     read: Callable[[UUID], Investigation],
     schedule: Callable[[UUID], None],
+    audit_denial: AuditSink | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/incidents")
 
@@ -27,11 +29,16 @@ def investigation_router(
         trace = uuid4()
         headers = {"X-Correlation-ID": str(trace)}
         actor = authenticate(request.headers.getlist("authorization"))
+        identity = None
 
         def reject(status: int, error: str) -> JSONResponse:
             logger.warning(
                 "Investigation request rejected actor=%s permission=%s reason=%s correlation_id=%s",
                 actor.id if actor else "-", permission, error, trace,
+            )
+            record_denial(
+                audit_denial, "analyst" if actor else "anonymous", actor.id if actor else "anonymous",
+                permission, "incident", identity, trace, status,
             )
             return JSONResponse(
                 {"error": error, "correlation_id": str(trace)}, status_code=status, headers=headers,

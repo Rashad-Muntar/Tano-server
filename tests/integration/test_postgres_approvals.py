@@ -16,15 +16,20 @@ from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from tano import bootstrap
+from tano.modules.agents.triage.agent import ModelResult, TriageOutput
+from tano.modules.audit.postgres import append_event, audit_events
+from tano.modules.incidents.infrastructure.postgres import incident_events
 from tano.modules.incidents.infrastructure.postgres import incidents
 from tano.modules.playbooks.infrastructure import postgres as playbook_store
 from tano.modules.playbooks.infrastructure.postgres import approvals, response_actions
 from tano.modules.playbooks.infrastructure.simulator import simulated_session_containments, verify_demo_session
+from tano.processing import process_event
 
 REQUESTER = {"Authorization": f"Bearer {'a' * 64}"}
 REVIEWER = {"Authorization": f"Bearer {'b' * 64}"}
 READER = {"Authorization": f"Bearer {'c' * 64}"}
 EXECUTOR = {"Authorization": f"Bearer {'d' * 64}"}
+AUDITOR = {"Authorization": f"Bearer {'e' * 64}"}
 
 
 @pytest.fixture
@@ -42,11 +47,12 @@ def lab(tmp_path, monkeypatch):
     analyst_settings = tmp_path / "analysts.json"
     analyst_settings.write_text(json.dumps({"analysts": [
         {"id": "requester", "token": "a" * 64, "permissions": [
-            "approval:request", "approval:decide", "incident:close",
+            "approval:request", "approval:decide", "incident:close", "incident:update", "investigation:start",
         ]},
         {"id": "reviewer", "token": "b" * 64, "permissions": ["approval:decide"]},
         {"id": "reader", "token": "c" * 64, "permissions": ["investigation:read"]},
         {"id": "executor", "token": "d" * 64, "permissions": ["playbook:execute"]},
+        {"id": "auditor", "token": "e" * 64, "permissions": ["audit:read"]},
     ]}), encoding="utf-8")
     broker_settings = tmp_path / "broker-url"
     broker_settings.write_text("redis://:test-only@localhost:6379/0", encoding="utf-8")
@@ -441,3 +447,126 @@ def test_verification_storage_error_leaves_execution_committed(executing_lab, mo
     replay = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
     assert replay.status_code == 200
     assert replay.json()["id"] == str(action["id"]) and replay.json()["verification_status"] == "verified"
+
+
+def test_audit_links_actor_action_and_outcome_without_payloads(executing_lab, lab, monkeypatch, tmp_path):
+    _, owner = executing_lab
+    _, _, analyst_engine = lab
+    wazuh_token = "w" * 64
+    wazuh_file = tmp_path / "wazuh-token"
+    wazuh_file.write_text(wazuh_token, encoding="ascii")
+    ingest_file = tmp_path / "ingest-database-url"
+    monkeypatch.setenv("TANO_WAZUH_TOKEN_FILE", str(wazuh_file))
+    monkeypatch.setenv("TANO_DATABASE_URL_FILE", str(ingest_file))
+    ingest_engine = create_engine(owner.url, hide_parameters=True, connect_args={"options": "-c role=tano_ingest"})
+    worker_engine = create_engine(owner.url, hide_parameters=True, connect_args={"options": "-c role=tano_worker"})
+    monkeypatch.setattr(bootstrap, "database_engine", lambda path: ingest_engine if path == str(ingest_file)
+                        else analyst_engine)
+    monkeypatch.setattr(bootstrap, "enqueue_event", lambda _broker, event_id:
+                        process_event(worker_engine, event_id, audit=append_event))
+    monkeypatch.setattr(bootstrap, "enqueue_investigation", lambda *_: None)
+    from tano import worker
+
+    monkeypatch.setattr(worker, "engine", worker_engine)
+    model_marker = "PRIVATE-MODEL-CONTENT"
+    output = TriageOutput(
+        summary=model_marker, evidence_reference="E1", missing_information="Unknown impact", follow_up="Review",
+    )
+    monkeypatch.setattr(worker, "infer", lambda *_: ModelResult(output, 80, 30, 100))
+    app = FastAPI()
+    bootstrap.configure_ingestion(app)
+    bootstrap.configure_incidents(app)
+
+    raw_marker = "PRIVATE-RAW-EVENT"
+    note_marker = "PRIVATE-INCIDENT-NOTE"
+    raw = json.loads((Path(__file__).parents[1] / "fixtures/wazuh/windows-application-100100.json").read_bytes())
+    raw["id"] = f"audit-{uuid4()}"
+    raw["agent"]["id"] = str(uuid4().int)[:16]
+    raw["full_log"] = raw_marker
+    url = "/api/v1/ingestion/wazuh/alerts"
+    try:
+        with TestClient(app) as client:
+            rejected = client.post(url, json=raw, headers={"Authorization": "Bearer PRIVATE-INVALID-TOKEN"})
+            sent = client.post(url, json=raw, headers={"Authorization": f"Bearer {wazuh_token}"})
+            replay = client.post(url, json=raw, headers={"Authorization": f"Bearer {wazuh_token}"})
+            assert (rejected.status_code, sent.status_code, replay.status_code) == (401, 201, 200)
+            event_id = UUID(sent.json()["event_id"])
+            with owner.connect() as connection:
+                incident_id = connection.scalar(select(incident_events.c.incident_id).where(
+                    incident_events.c.event_id == event_id,
+                ))
+            incident_route = f"/api/v1/incidents/{incident_id}"
+            changed = client.patch(incident_route, headers=REQUESTER, json={"description": note_marker})
+            assert changed.status_code == 200
+            started = client.post(f"{incident_route}/investigations", headers=REQUESTER)
+            assert started.status_code == 202
+            worker.investigate.run(started.json()["id"])
+
+            request, route = request_approval(client, incident_route)
+            rejected_proposal = client.post(f"{route}/decision", headers=REVIEWER, json={
+                "binding": request.json()["binding"], "decision": "rejected",
+            })
+            assert rejected_proposal.status_code == 200
+            request, route = request_approval(client, incident_route)
+            binding = request.json()["binding"]
+            approved = client.post(f"{route}/decision", headers=REVIEWER, json={
+                "binding": binding, "decision": "approved",
+            })
+            assert approved.status_code == 200
+            denied = client.post(f"{route}/execute", headers=REVIEWER, json={"binding": binding})
+            executed = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+            assert denied.status_code == 403 and executed.status_code == 200
+            assert executed.json()["verification_status"] == "verified"
+            assert client.get("/api/v1/audit-events", headers=REQUESTER).status_code == 403
+            assert client.get("/api/v1/audit-events?limit=101", headers=AUDITOR).status_code == 422
+
+            captured = []
+
+            def events_for(response):
+                trace = response.headers["X-Correlation-ID"]
+                history = client.get("/api/v1/audit-events", headers=AUDITOR, params={"correlation_id": trace})
+                assert history.status_code == 200
+                events = history.json()["events"]
+                assert events and all(event["correlation_id"] == trace for event in events)
+                captured.extend(events)
+                return {(event["actor_id"], event["action"], event["outcome"]) for event in events}
+
+            assert events_for(rejected) == {("anonymous", "ingestion.receive", "denied")}
+            assert events_for(sent) == {
+                ("wazuh", "ingestion.receive", "accepted"), ("worker", "detection.process", "matched"),
+                ("worker", "incident.open", "succeeded"), ("worker", "incident.link", "succeeded"),
+            }
+            assert events_for(replay) == {("wazuh", "ingestion.receive", "replayed")}
+            assert events_for(changed) == {("requester", "incident:update", "succeeded")}
+            assert events_for(started) == {
+                ("requester", "investigation:start", "accepted"), ("worker", "investigation.run", "started"),
+                ("worker", "tool.evidence_read", "succeeded"), ("worker", "tool.ollama", "started"),
+                ("worker", "tool.ollama", "succeeded"), ("worker", "investigation.run", "succeeded"),
+            }
+            assert events_for(rejected_proposal) == {("reviewer", "approval.decide", "rejected")}
+            assert events_for(request) == {("requester", "approval.request", "accepted")}
+            assert events_for(approved) == {("reviewer", "approval.decide", "approved")}
+            assert events_for(denied) == {("reviewer", "response.execute", "denied")}
+            assert events_for(executed) == {
+                ("executor", "response.execute", "succeeded"), ("lab-simulator", "tool.simulator_write", "succeeded"),
+                ("lab-simulator", "tool.simulator_read", "verified"), ("lab-simulator", "response.verify", "verified"),
+            }
+            encoded = json.dumps(captured)
+            for private in (wazuh_token, "a" * 64, "b" * 64, "d" * 64, "e" * 64,
+                            raw_marker, model_marker, note_marker, "PRIVATE-INVALID-TOKEN"):
+                assert private not in encoded
+            assert all(datetime.fromisoformat(event["occurred_at"]).utcoffset() == timedelta(0) for event in captured)
+
+        with owner.connect() as connection:
+            for role in ("tano_ingest", "tano_worker", "tano_incident_api"):
+                assert not connection.scalar(text(
+                    "SELECT has_table_privilege(:role, 'audit_events', 'UPDATE, DELETE, TRUNCATE')"
+                ), {"role": role})
+            assert not connection.scalar(text("SELECT has_table_privilege('tano_worker', 'audit_events', 'SELECT')"))
+            assert connection.scalar(select(audit_events.c.id).where(
+                audit_events.c.correlation_id == UUID(executed.headers["X-Correlation-ID"]),
+                audit_events.c.action == "response.verify",
+            ))
+    finally:
+        ingest_engine.dispose()
+        worker_engine.dispose()

@@ -11,7 +11,7 @@ class IngestionReceipt:
     created: bool
 
 
-EventWriter = Callable[[SecurityEvent, bytes], IngestionReceipt]
+EventWriter = Callable[[SecurityEvent, bytes, UUID], IngestionReceipt]
 
 
 class EventStorageUnavailable(Exception):
@@ -25,11 +25,12 @@ class EventQueueUnavailable(Exception):
 def ingest_and_schedule(
     event: SecurityEvent,
     raw: bytes,
+    correlation_id: UUID,
     *,
     write_event: EventWriter,
     schedule: Callable[[UUID], None],
 ) -> IngestionReceipt:
-    receipt = write_event(event, raw)
+    receipt = write_event(event, raw, correlation_id)
     # A duplicate can recover a failed handoff. The worker checks durable processing state.
     schedule(receipt.event_id)
     return receipt

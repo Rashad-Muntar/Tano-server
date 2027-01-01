@@ -9,7 +9,7 @@ from tano.modules.incidents.domain.lifecycle import (
 
 
 AnalystPermission = IncidentPermission | Literal[
-    "investigation:start", "investigation:read", "approval:request", "approval:decide", "playbook:execute",
+    "investigation:start", "investigation:read", "approval:request", "approval:decide", "playbook:execute", "audit:read",
 ]
 
 

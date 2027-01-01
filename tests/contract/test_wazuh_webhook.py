@@ -22,7 +22,7 @@ EVENT_ID = UUID("3bce32e5-c30a-4ea7-961d-0bf68ac38eba")
 def client_and_writes():
     writes = []
 
-    def save(event, raw):
+    def save(event, raw, _trace):
         writes.append((event, raw))
         return IngestionReceipt(event_id=EVENT_ID, created=len(writes) == 1)
 
@@ -101,7 +101,7 @@ def test_non_json_media_type_is_rejected(client_and_writes):
 
 
 def test_storage_failure_is_correlated_and_does_not_expose_details():
-    def fail(event, raw):
+    def fail(event, raw, _trace):
         raise EventStorageUnavailable("database-specific diagnostic")
 
     app = FastAPI()
@@ -119,7 +119,7 @@ def test_replay_recovers_failed_queue_handoff():
     writes = []
     schedules = []
 
-    def save(event, raw):
+    def save(event, raw, _trace):
         writes.append(raw)
         return IngestionReceipt(event_id=EVENT_ID, created=len(writes) == 1)
 
@@ -129,8 +129,8 @@ def test_replay_recovers_failed_queue_handoff():
         if len(schedules) == 1:
             raise EventQueueUnavailable()
 
-    def write(event, raw):
-        return ingest_and_schedule(event, raw, write_event=save, schedule=schedule)
+    def write(event, raw, trace):
+        return ingest_and_schedule(event, raw, trace, write_event=save, schedule=schedule)
 
     app = FastAPI()
     app.include_router(wazuh_router(TOKEN, write))
