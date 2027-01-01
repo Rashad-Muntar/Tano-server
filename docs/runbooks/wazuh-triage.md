@@ -37,6 +37,10 @@ The analysis covers the normalized alerts selected when the investigation starts
 
 New reports include a `timeline` section. Events are ordered by Windows event time, with the source event UUID breaking ties. Each entry cites its event and its persisted evidence record. A Windows event time later than PostgreSQL evidence collection is listed under `contradictions` and cites the affected record. Review both clocks when this occurs. The timeline lists gaps such as host activity beyond the selected alerts and unavailable collection times. Earlier saved reports retain their existing format.
 
+## Read the risk assessment
+
+New reports include a `risk_assessment` section. Its proposed severity is the highest Wazuh severity in the saved snapshot and cites every selected alert at that level. Affected assets are Wazuh agent names observed in those alerts, each with its own evidence IDs. Confidence in compromise or impact is unknown, and the section identifies unresolved questions and missing agent names. The proposal leaves the incident's stored severity under the existing application policy. Agent names stay out of the Ollama prompt. Earlier saved reports retain their existing format.
+
 ## Verify with Windows telemetry
 
 Generate two authorized Windows test events in the same five-minute UTC window after the agent becomes active, then wait for their incident links.
@@ -48,5 +52,7 @@ docker compose exec -T db psql -U tano -d tano -c "SELECT l.incident_id, s.id AS
 ```
 
 Start the investigation for the resulting open incident and read the saved report. A valid evidence citation matches an ID in `investigation_evidence` for the run, whose event ID also appears in `incident_events` for the incident. Expect one repeated-alert finding for rule 100100 with both evidence IDs and two chronological timeline entries with the same citations and timestamps as their evidence rows. The triage report flags unknown impact, intent, and compromise. The local setup exposes the API inside the container, reachable there at `http://127.0.0.1:8000` by an authorized lab operator.
+
+Confirm that the assessment cites the stored alerts supplying the proposed severity and the Windows lab agent name. Review its confidence and uncertainties alongside the timeline.
 
 Run `uv run --locked pytest -q tests/contract tests/unit` for the API and graph tests. For PostgreSQL, use the dedicated `tano_test` database and run `docker compose run --rm -e TANO_RUN_POSTGRES_TEST=1 migrate .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration`.

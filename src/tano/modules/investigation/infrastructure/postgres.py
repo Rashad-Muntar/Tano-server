@@ -120,6 +120,7 @@ def start_investigation(
                         "occurred_at": item.occurred_at.astimezone(UTC).isoformat(),
                         "collected_at": item.collected_at.astimezone(UTC).isoformat(),
                         "severity": item.severity,
+                        "agent_name": item.normalized_fields.get("agent_name", ""),
                         "rule_id": "100100" if item.normalized_fields.get("rule_id") == "100100" else "unknown",
                         "event_type": "windows.application",
                     },

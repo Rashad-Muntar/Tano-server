@@ -11,7 +11,7 @@ from sqlalchemy import create_engine, select, text
 
 from tano.bootstrap import database_url
 from tano.modules.agents.triage.agent import ModelResult, TriageOutput
-from tano.modules.incidents.infrastructure.postgres import incident_events
+from tano.modules.incidents.infrastructure.postgres import incident_events, incidents
 from tano.modules.ingestion.api.schemas import WazuhAlert
 from tano.modules.ingestion.infrastructure.postgres import store_event
 from tano.modules.investigation.application.workflow import run_triage
@@ -97,6 +97,18 @@ def test_scoped_roles_persist_one_run_and_report_with_four_stored_evidence_rows(
             for entry in timeline["events"]
         )
         assert timeline["contradictions"] == []
+        assessment = saved.report["risk_assessment"]
+        cited_ids = [str(item.id) for item in evidence]
+        assert assessment["proposed_severity"] == event.severity
+        assert assessment["severity_rationale"]["evidence_ids"] == cited_ids
+        assert assessment["affected_assets"] == [
+            {"agent_name": event.fields["agent_name"], "evidence_ids": cited_ids}
+        ]
+        assert assessment["confidence"] == "unknown" and assessment["uncertainties"]
+        with owner.connect() as connection:
+            assert connection.execute(
+                select(incidents.c.severity).where(incidents.c.id == incident_id)
+            ).scalar_one() == event.severity
         assert saved.report["unsupported_conclusions"] and saved.output_tokens == 42
     finally:
         for engine in (owner, worker, analyst):

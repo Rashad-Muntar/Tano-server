@@ -1,8 +1,10 @@
+import json
 from uuid import uuid4
 
 import pytest
 
 from tano.modules.agents.triage.agent import Evidence, ModelResult, TriageFailed, TriageOutput
+from tano.modules.agents.triage import ollama
 from tano.modules.agents.triage.ollama import local_endpoint
 from tano.modules.investigation.application.workflow import run_triage
 
@@ -36,6 +38,9 @@ def test_workflow_uses_one_model_call_and_only_scoped_citations():
     assert timeline["events"][0]["evidence_id"] == str(evidence.id)
     assert timeline["events"][0]["event_id"] == str(evidence.event_id)
     assert timeline["contradictions"] == [] and timeline["missing_information"]
+    risk = report["risk_assessment"]
+    assert risk["proposed_severity"] == 5 and risk["confidence"] == "unknown"
+    assert risk["severity_rationale"]["evidence_ids"] == [str(evidence.id)]
 
 
 def test_out_of_scope_model_reference_is_rejected():
@@ -56,3 +61,20 @@ def test_summary_must_cite_evidence():
 
     with pytest.raises(ValidationError):
         example_output(None)
+
+
+def test_ollama_prompt_excludes_agent_name(monkeypatch):
+    evidence = Evidence(uuid4(), uuid4(), 1, {"severity": 5, "agent_name": "lab-private-name"})
+
+    async def request(_url, payload):
+        prompt = json.loads(payload["messages"][1]["content"])
+        assert prompt["evidence"] == [{"reference": "E1", "severity": 5}]
+        return json.dumps({
+            "message": {"content": example_output("E1").model_dump_json()},
+            "done": True,
+            "prompt_eval_count": 80,
+            "eval_count": 42,
+        }).encode()
+
+    monkeypatch.setattr(ollama, "request_triage", request)
+    assert ollama.infer("http://localhost:11434", (evidence,), "medium").output == example_output("E1")

@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from tano.modules.agents.evidence import MAX_EVIDENCE, Evidence
 from tano.modules.agents.investigation.timeline import build_timeline
 from tano.modules.agents.log_analysis.agent import analyze_logs
+from tano.modules.agents.risk_assessment.agent import assess_risk
 from tano.modules.agents.triage.agent import (
     ModelResult, TriageFailed, build_report, priority_for,
 )
@@ -82,6 +83,11 @@ def run_triage(evidence: tuple[Evidence, ...], infer: InferTriage) -> TriageRepo
         timeline = build_timeline(state["evidence"]).model_dump(mode="json")
         return {"result": replace(result, report={**result.report, "timeline": timeline})}
 
+    def risk_assessment(state: TriageState) -> dict:
+        result = state["result"]
+        assessment = assess_risk(state["evidence"]).model_dump(mode="json")
+        return {"result": replace(result, report={**result.report, "risk_assessment": assessment})}
+
     graph = StateGraph(TriageState)
     graph.add_node("triage", triage)
     graph.add_edge(START, "triage")
@@ -89,5 +95,7 @@ def run_triage(evidence: tuple[Evidence, ...], infer: InferTriage) -> TriageRepo
     graph.add_edge("triage", "log_analysis")
     graph.add_node("evidence_correlation", evidence_correlation)
     graph.add_edge("log_analysis", "evidence_correlation")
-    graph.add_edge("evidence_correlation", END)
-    return graph.compile().invoke({"evidence": evidence}, config={"recursion_limit": 5})["result"]
+    graph.add_node("risk_assessment", risk_assessment)
+    graph.add_edge("evidence_correlation", "risk_assessment")
+    graph.add_edge("risk_assessment", END)
+    return graph.compile().invoke({"evidence": evidence}, config={"recursion_limit": 6})["result"]
