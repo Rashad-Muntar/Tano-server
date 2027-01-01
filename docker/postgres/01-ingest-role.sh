@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-export TANO_INGEST_PASSWORD="$(cat /run/secrets/ingest_password)"
+# Windows PowerShell writes CRLF secret files by default.
+export TANO_INGEST_PASSWORD="$(tr -d '\r' < /run/secrets/ingest_password)"
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
 \getenv ingest_password TANO_INGEST_PASSWORD
 CREATE ROLE tano_ingest LOGIN PASSWORD :'ingest_password';
