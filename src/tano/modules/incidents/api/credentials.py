@@ -42,6 +42,9 @@ class AnalystRegistry:
     def analyst_ids(self) -> frozenset[str]:
         return frozenset(analyst.id for _, analyst in self.credentials)
 
+    def ids_with_permission(self, permission: AnalystPermission) -> frozenset[str]:
+        return frozenset(analyst.id for _, analyst in self.credentials if permission in analyst.permissions)
+
     def authenticate(self, authorization: list[str]) -> Analyst | None:
         if len(authorization) != 1:
             return None

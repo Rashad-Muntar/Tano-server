@@ -13,14 +13,18 @@ from alembic.config import Config
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from tano import bootstrap
 from tano.modules.incidents.infrastructure.postgres import incidents
-from tano.modules.playbooks.infrastructure.postgres import approvals
+from tano.modules.playbooks.infrastructure import postgres as playbook_store
+from tano.modules.playbooks.infrastructure.postgres import approvals, response_actions
+from tano.modules.playbooks.infrastructure.simulator import simulated_session_containments
 
 REQUESTER = {"Authorization": f"Bearer {'a' * 64}"}
 REVIEWER = {"Authorization": f"Bearer {'b' * 64}"}
 READER = {"Authorization": f"Bearer {'c' * 64}"}
+EXECUTOR = {"Authorization": f"Bearer {'d' * 64}"}
 
 
 @pytest.fixture
@@ -42,6 +46,7 @@ def lab(tmp_path, monkeypatch):
         ]},
         {"id": "reviewer", "token": "b" * 64, "permissions": ["approval:decide"]},
         {"id": "reader", "token": "c" * 64, "permissions": ["investigation:read"]},
+        {"id": "executor", "token": "d" * 64, "permissions": ["playbook:execute"]},
     ]}), encoding="utf-8")
     broker_settings = tmp_path / "broker-url"
     broker_settings.write_text("redis://:test-only@localhost:6379/0", encoding="utf-8")
@@ -49,6 +54,7 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setenv("TANO_ANALYSTS_FILE", str(analyst_settings))
     monkeypatch.setenv("TANO_INCIDENT_DATABASE_URL_FILE", str(settings))
     monkeypatch.delenv("TANO_WAZUH_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("TANO_SIMULATION_EXECUTION_ENABLED", raising=False)
 
     owner = create_engine(url, hide_parameters=True)
     analyst = create_engine(url, hide_parameters=True, connect_args={"options": "-c role=tano_incident_api"})
@@ -180,3 +186,169 @@ def test_concurrent_rejections_record_one_terminal_decision(lab):
     assert client.get(route, headers=REVIEWER).json()["status"] == "rejected"
     replay = client.post(f"{route}/decision", headers=REVIEWER, json={**payload, "decision": "approved"})
     assert replay.status_code == 409 and replay.json()["error"] == "approval_already_decided"
+
+
+@pytest.fixture
+def executing_lab(lab, monkeypatch):
+    _, owner, _ = lab
+    monkeypatch.setenv("TANO_SIMULATION_EXECUTION_ENABLED", "true")
+    app = FastAPI()
+    bootstrap.configure_incidents(app)
+    with TestClient(app) as client:
+        yield client, owner
+
+
+def approve(client, route, binding):
+    response = client.post(f"{route}/decision", headers=REVIEWER, json={
+        "decision": "approved", "binding": binding,
+    })
+    assert response.status_code == 200
+
+
+def test_approved_simulation_executes_once_under_concurrent_replay(executing_lab):
+    client, owner = executing_lab
+    incident_route = open_incident(owner)
+    receipt, route = request_approval(client, incident_route)
+    binding = receipt.json()["binding"]
+    approve(client, route, binding)
+    second, second_route = request_approval(client, incident_route)
+    approve(client, second_route, second.json()["binding"])
+    barrier = Barrier(2, timeout=10)
+
+    def execute(_):
+        barrier.wait()
+        return client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, replay = list(pool.map(execute, range(2)))
+    assert first.status_code == replay.status_code == 200
+    executed = first.json()
+    assert executed == replay.json()
+    assert executed["executed_by"] == "executor" and executed["status"] == "succeeded"
+    assert executed["verification_status"] == "unavailable"
+
+    second_attempt = client.post(f"{second_route}/execute", headers=EXECUTOR, json={
+        "binding": second.json()["binding"],
+    })
+    assert second_attempt.status_code == 409
+    assert second_attempt.json()["error"] == "simulation_already_contained"
+    incident_id = UUID(binding["preconditions"]["incident_id"])
+    with owner.connect() as connection:
+        action = connection.execute(select(response_actions).where(
+            response_actions.c.incident_id == incident_id,
+        )).mappings().one()
+        state = connection.execute(select(simulated_session_containments).where(
+            simulated_session_containments.c.incident_id == incident_id,
+        )).mappings().one()
+    assert state["state"] == "contained" and state["execution_id"] == action["id"] == UUID(executed["id"])
+    assert action["approval_id"] == UUID(receipt.json()["id"])
+    assert action["correlation_id"] == UUID(executed["correlation_id"])
+
+
+def test_execution_blocks_invalid_approvals_and_changes_no_simulator_state(executing_lab, lab):
+    client, owner = executing_lab
+    disabled_client, _, _ = lab
+    incident_route = open_incident(owner)
+    receipt, route = request_approval(client, incident_route)
+    binding = receipt.json()["binding"]
+    payload = {"binding": binding}
+    assert client.post(f"{route}/execute", json=payload).status_code == 401
+    assert client.post(f"{route}/execute", headers=REVIEWER, json=payload).status_code == 403
+    assert client.post(f"/api/v1/approvals/{uuid4()}/execute", headers=EXECUTOR, json=payload).status_code == 404
+    pending = client.post(f"{route}/execute", headers=EXECUTOR, json=payload)
+    assert pending.status_code == 409 and pending.json()["error"] == "approval_not_approved"
+    assert client.post(f"{route}/decision", headers=REVIEWER, json={
+        "decision": "rejected", "binding": binding,
+    }).status_code == 200
+    rejected = client.post(f"{route}/execute", headers=EXECUTOR, json=payload)
+    assert rejected.status_code == 409 and rejected.json()["error"] == "approval_not_approved"
+
+    approved, route = request_approval(client, incident_route)
+    binding = approved.json()["binding"]
+    payload = {"binding": binding}
+    approve(client, route, binding)
+    disabled = disabled_client.post(f"{route}/execute", headers=EXECUTOR, json=payload)
+    assert disabled.status_code == 403 and disabled.json()["error"] == "simulation_execution_disabled"
+    for field in ("action", "target"):
+        mismatched = client.post(f"{route}/execute", headers=EXECUTOR, json={
+            "binding": {**binding, field: "unregistered"},
+        })
+        assert mismatched.status_code == 409 and mismatched.json()["error"] == "approval_binding_mismatch"
+
+    with owner.begin() as connection:
+        connection.execute(approvals.update().where(approvals.c.id == UUID(approved.json()["id"])).values(
+            created_at=func.clock_timestamp() - text("interval '16 minutes'"),
+            decided_at=func.clock_timestamp() - text("interval '5 minutes'"),
+            expires_at=func.clock_timestamp() - text("interval '1 minute'"),
+        ))
+    expired = client.post(f"{route}/execute", headers=EXECUTOR, json=payload)
+    assert expired.status_code == 409 and expired.json()["error"] == "approval_expired"
+
+    unregistered, route = request_approval(client, incident_route)
+    binding = unregistered.json()["binding"]
+    approve(client, route, binding)
+    changed = {**binding, "target": "unregistered"}
+    with owner.begin() as connection:
+        connection.execute(approvals.update().where(
+            approvals.c.id == UUID(unregistered.json()["id"]),
+        ).values(binding=changed))
+    denied = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": changed})
+    assert denied.status_code == 409 and denied.json()["error"] == "approval_invalidated"
+
+    stale, route = request_approval(client, incident_route)
+    binding = stale.json()["binding"]
+    approve(client, route, binding)
+    assert client.post(f"{incident_route}/close", headers=REQUESTER).status_code == 200
+    invalidated = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+    assert invalidated.status_code == 409 and invalidated.json()["error"] == "approval_invalidated"
+
+    incident_id = UUID(binding["preconditions"]["incident_id"])
+    with owner.connect() as connection:
+        assert connection.scalar(select(response_actions.c.id).where(
+            response_actions.c.incident_id == incident_id,
+        )) is None
+        assert connection.scalar(select(simulated_session_containments.c.state).where(
+            simulated_session_containments.c.incident_id == incident_id,
+        )) is None
+
+
+def test_execution_rechecks_reviewer_permission(executing_lab):
+    client, owner = executing_lab
+    receipt, route = request_approval(client, open_incident(owner))
+    binding = receipt.json()["binding"]
+    approve(client, route, binding)
+    settings = Path(os.environ["TANO_ANALYSTS_FILE"])
+    analysts = json.loads(settings.read_text(encoding="utf-8"))
+    next(actor for actor in analysts["analysts"] if actor["id"] == "reviewer")["permissions"] = []
+    settings.write_text(json.dumps(analysts), encoding="utf-8")
+    restarted = FastAPI()
+    bootstrap.configure_incidents(restarted)
+    with TestClient(restarted) as restarted_client:
+        denied = restarted_client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+    assert denied.status_code == 403 and denied.json()["error"] == "approver_permission_invalid"
+
+
+def test_simulator_failure_rolls_back_reservation_and_effect(executing_lab, monkeypatch):
+    client, owner = executing_lab
+    receipt, route = request_approval(client, open_incident(owner))
+    binding = receipt.json()["binding"]
+    approve(client, route, binding)
+    original = playbook_store.contain_demo_session
+
+    def fail_after_write(connection, incident_id, execution_id):
+        original(connection, incident_id, execution_id)
+        raise SQLAlchemyError("test rollback")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(playbook_store, "contain_demo_session", fail_after_write)
+        response = client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding})
+    assert response.status_code == 503 and response.json()["error"] == "execution_storage_unavailable"
+    incident_id = UUID(binding["preconditions"]["incident_id"])
+    with owner.connect() as connection:
+        assert connection.scalar(select(response_actions.c.id).where(
+            response_actions.c.incident_id == incident_id,
+        )) is None
+        assert connection.scalar(select(simulated_session_containments.c.state).where(
+            simulated_session_containments.c.incident_id == incident_id,
+        )) is None
+    assert client.post(f"{route}/execute", headers=EXECUTOR, json={"binding": binding}).status_code == 200
