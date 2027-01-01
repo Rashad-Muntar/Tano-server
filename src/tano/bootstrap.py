@@ -17,6 +17,8 @@ from tano.modules.ingestion.application.ingest import ingest_and_schedule
 from tano.modules.ingestion.infrastructure.postgres import store_event
 from tano.modules.investigation.api.routes import investigation_router
 from tano.modules.investigation.infrastructure.postgres import read_investigation, start_investigation
+from tano.modules.playbooks.api.routes import approval_router
+from tano.modules.playbooks.infrastructure.postgres import create_approval, decide_approval, read_approval
 
 
 def database_url(path: str) -> URL:
@@ -78,6 +80,10 @@ def configure_incidents(app: FastAPI) -> None:
     registry = load_analysts(analyst_file, wazuh_token)
     engine = database_engine(url_file)
     app.include_router(incident_router(registry, partial(mutate_incident, engine)))
+    app.include_router(approval_router(
+        registry.authenticate, partial(create_approval, engine), partial(read_approval, engine),
+        partial(decide_approval, engine),
+    ))
     broker = create_broker()
     app.include_router(investigation_router(
         registry.authenticate, partial(start_investigation, engine),

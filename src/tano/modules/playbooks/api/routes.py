@@ -1,0 +1,108 @@
+import logging
+from collections.abc import Callable
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Request
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
+from starlette.responses import JSONResponse
+
+from tano.modules.incidents.application.lifecycle import Analyst
+from tano.modules.playbooks.application.approvals import (
+    ApprovalConflict, ApprovalDecision, ApprovalNotFound, ApprovalPermissionDenied,
+    ApprovalStorageUnavailable, ApprovalView,
+)
+
+MAX_APPROVAL_BYTES = 4096
+logger = logging.getLogger(__name__)
+
+
+def approval_router(
+    authenticate: Callable[[list[str]], Analyst | None],
+    create: Callable[[UUID, str, UUID], ApprovalView],
+    read: Callable[[UUID], ApprovalView],
+    decide: Callable[[UUID, ApprovalDecision, str, UUID], ApprovalView],
+) -> APIRouter:
+    router = APIRouter(prefix="/api/v1")
+
+    async def handle(
+        request: Request, resource_id: str, operation: Literal["create", "read", "decide"],
+    ) -> JSONResponse:
+        trace = uuid4()
+        headers = {"X-Correlation-ID": str(trace)}
+        actor = authenticate(request.headers.getlist("authorization"))
+        permission = "approval:request" if operation == "create" else "approval:decide"
+
+        def reject(status: int, error: str) -> JSONResponse:
+            logger.warning(
+                "Approval request rejected actor=%s operation=%s reason=%s correlation_id=%s",
+                actor.id if actor else "-", operation, error, trace,
+            )
+            return JSONResponse(
+                {"error": error, "correlation_id": str(trace)}, status_code=status, headers=headers,
+            )
+
+        if actor is None:
+            headers["WWW-Authenticate"] = "Bearer"
+            return reject(401, "unauthorized")
+        if permission not in actor.permissions:
+            return reject(403, "approval_permission_denied")
+        try:
+            identity = UUID(resource_id)
+        except ValueError:
+            return reject(422, "invalid_incident_id" if operation == "create" else "invalid_approval_id")
+
+        if operation == "decide":
+            media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                return reject(415, "unsupported_media_type")
+        body = bytearray()
+        if operation != "read":
+            try:
+                async for chunk in request.stream():
+                    if len(body) + len(chunk) > MAX_APPROVAL_BYTES:
+                        return reject(413, "approval_request_too_large")
+                    body.extend(chunk)
+            except ClientDisconnect:
+                return reject(400, "incomplete_request")
+
+        try:
+            if operation == "create":
+                if body:
+                    return reject(422, "unexpected_approval_request_body")
+                approval = await run_in_threadpool(create, identity, actor.id, trace)
+            elif operation == "read":
+                approval = await run_in_threadpool(read, identity)
+            else:
+                try:
+                    command = ApprovalDecision.model_validate_json(body)
+                except ValidationError:
+                    return reject(422, "invalid_approval_decision")
+                approval = await run_in_threadpool(decide, identity, command, actor.id, trace)
+        except ApprovalPermissionDenied:
+            return reject(403, "approval_permission_denied")
+        except ApprovalNotFound:
+            return reject(404, "incident_not_found" if operation == "create" else "approval_not_found")
+        except ApprovalConflict as error:
+            return reject(409, error.code)
+        except ApprovalStorageUnavailable:
+            return reject(503, "approval_storage_unavailable")
+
+        status = 201 if operation == "create" else 200
+        return JSONResponse(approval.model_dump(mode="json"), status_code=status, headers=headers)
+
+    @router.post("/incidents/{incident_id}/approvals")
+    async def request_approval(request: Request, incident_id: str) -> JSONResponse:
+        return await handle(request, incident_id, "create")
+
+    @router.get("/approvals/{approval_id}")
+    async def get_approval(request: Request, approval_id: str) -> JSONResponse:
+        return await handle(request, approval_id, "read")
+
+    @router.post("/approvals/{approval_id}/decision")
+    async def record_decision(request: Request, approval_id: str) -> JSONResponse:
+        return await handle(request, approval_id, "decide")
+
+    return router

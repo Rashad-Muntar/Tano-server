@@ -8,7 +8,9 @@ from tano.modules.incidents.domain.lifecycle import (
 )
 
 
-AnalystPermission = IncidentPermission | Literal["investigation:start", "investigation:read"]
+AnalystPermission = IncidentPermission | Literal[
+    "investigation:start", "investigation:read", "approval:request", "approval:decide",
+]
 
 
 @dataclass(frozen=True, slots=True)
