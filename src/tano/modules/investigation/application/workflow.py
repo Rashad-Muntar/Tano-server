@@ -13,6 +13,7 @@ from tano.modules.agents.risk_assessment.agent import assess_risk
 from tano.modules.agents.triage.agent import (
     ModelResult, TriageFailed, build_report, priority_for,
 )
+from tano.modules.investigation.application.report import assemble_report
 
 InferTriage = Callable[[tuple[Evidence, ...], str], ModelResult]
 
@@ -98,4 +99,5 @@ def run_triage(evidence: tuple[Evidence, ...], infer: InferTriage) -> TriageRepo
     graph.add_node("risk_assessment", risk_assessment)
     graph.add_edge("evidence_correlation", "risk_assessment")
     graph.add_edge("risk_assessment", END)
-    return graph.compile().invoke({"evidence": evidence}, config={"recursion_limit": 6})["result"]
+    result = graph.compile().invoke({"evidence": evidence}, config={"recursion_limit": 6})["result"]
+    return replace(result, report=assemble_report(evidence, result.report))
