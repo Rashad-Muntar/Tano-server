@@ -95,6 +95,7 @@ def start_investigation(
                 select(
                     security_events.c.id, security_events.c.source, security_events.c.occurred_at,
                     security_events.c.severity, security_events.c.normalized_fields,
+                    func.statement_timestamp().label("collected_at"),
                 )
                 .join(incident_events, incident_events.c.event_id == security_events.c.id)
                 .where(incident_events.c.incident_id == incident_id, security_events.c.source == "wazuh")
@@ -117,6 +118,7 @@ def start_investigation(
                     "facts": {
                         "source": item.source,
                         "occurred_at": item.occurred_at.astimezone(UTC).isoformat(),
+                        "collected_at": item.collected_at.astimezone(UTC).isoformat(),
                         "severity": item.severity,
                         "rule_id": "100100" if item.normalized_fields.get("rule_id") == "100100" else "unknown",
                         "event_type": "windows.application",

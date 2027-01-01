@@ -1,5 +1,6 @@
 import os
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -86,6 +87,16 @@ def test_scoped_roles_persist_one_run_and_report_with_four_stored_evidence_rows(
         assert finding["alert_count"] == 4
         assert finding["evidence_ids"] == [str(item.id) for item in evidence]
         assert str(other_evidence[0].id) not in finding["evidence_ids"]
+        timeline = saved.report["timeline"]
+        ordered = sorted(evidence, key=lambda item: (item.facts["occurred_at"], item.event_id))
+        assert [(entry["event_id"], entry["evidence_id"]) for entry in timeline["events"]] == [
+            (str(item.event_id), str(item.id)) for item in ordered
+        ]
+        assert all(
+            datetime.fromisoformat(entry["collected_at"]) >= datetime.fromisoformat(entry["occurred_at"])
+            for entry in timeline["events"]
+        )
+        assert timeline["contradictions"] == []
         assert saved.report["unsupported_conclusions"] and saved.output_tokens == 42
     finally:
         for engine in (owner, worker, analyst):

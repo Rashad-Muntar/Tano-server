@@ -74,7 +74,13 @@ def infer(base: str, evidence: tuple[Evidence, ...], priority: str) -> ModelResu
             {"role": "system", "content": INSTRUCTIONS},
             {"role": "user", "content": json.dumps({
                 "priority": priority,
-                "evidence": [{"reference": item.reference, **item.facts} for item in evidence],
+                "evidence": [
+                    {"reference": item.reference, **{
+                        key: value for key, value in item.facts.items()
+                        if key in ("rule_id", "event_type", "occurred_at", "source", "severity")
+                    }}
+                    for item in evidence
+                ],
             })},
         ],
     }
