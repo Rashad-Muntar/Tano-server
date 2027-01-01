@@ -1,13 +1,15 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import NotRequired, TypedDict
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
 
+from tano.modules.agents.evidence import MAX_EVIDENCE, Evidence
+from tano.modules.agents.log_analysis.agent import analyze_logs
 from tano.modules.agents.triage.agent import (
-    MAX_EVIDENCE, Evidence, ModelResult, TriageFailed, build_report, priority_for,
+    ModelResult, TriageFailed, build_report, priority_for,
 )
 
 InferTriage = Callable[[tuple[Evidence, ...], str], ModelResult]
@@ -69,8 +71,15 @@ def run_triage(evidence: tuple[Evidence, ...], infer: InferTriage) -> TriageRepo
             model.elapsed_ms,
         )}
 
+    def log_analysis(state: TriageState) -> dict:
+        result = state["result"]
+        findings = analyze_logs(state["evidence"]).model_dump(mode="json")
+        return {"result": replace(result, report={**result.report, "log_analysis": findings})}
+
     graph = StateGraph(TriageState)
     graph.add_node("triage", triage)
     graph.add_edge(START, "triage")
-    graph.add_edge("triage", END)
-    return graph.compile().invoke({"evidence": evidence}, config={"recursion_limit": 3})["result"]
+    graph.add_node("log_analysis", log_analysis)
+    graph.add_edge("triage", "log_analysis")
+    graph.add_edge("log_analysis", END)
+    return graph.compile().invoke({"evidence": evidence}, config={"recursion_limit": 4})["result"]

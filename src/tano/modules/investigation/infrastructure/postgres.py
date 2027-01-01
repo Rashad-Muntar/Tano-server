@@ -2,14 +2,14 @@ from datetime import UTC
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    CheckConstraint, Column, DateTime, Engine, ForeignKey, Integer, String, Table,
+    CheckConstraint, Column, Connection, DateTime, Engine, ForeignKey, Integer, String, Table,
     UniqueConstraint, Uuid, func, select, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
 from tano.infrastructure.database import metadata
-from tano.modules.agents.triage.agent import MAX_EVIDENCE, Evidence
+from tano.modules.agents.evidence import MAX_EVIDENCE, Evidence
 from tano.modules.agents.triage.ollama import MODEL
 from tano.modules.investigation.application.workflow import (
     Investigation, InvestigationIneligible, InvestigationNotFound, InvestigationUnavailable, TriageReport,
@@ -149,15 +149,20 @@ def claim_investigation(engine: Engine, identity: UUID) -> tuple[Evidence, ...] 
             )
             return None
 
-        rows = connection.execute(
-            select(
-                investigation_evidence.c.id, investigation_evidence.c.event_id,
-                investigation_evidence.c.position, investigation_evidence.c.facts,
-            )
-            .where(investigation_evidence.c.investigation_id == identity)
-            .order_by(investigation_evidence.c.position)
-        ).mappings()
-        return tuple(Evidence(**row) for row in rows)
+        return _read_scoped_logs(connection, identity)
+
+
+def _read_scoped_logs(connection: Connection, investigation_id: UUID) -> tuple[Evidence, ...]:
+    rows = connection.execute(
+        select(
+            investigation_evidence.c.id, investigation_evidence.c.event_id,
+            investigation_evidence.c.position, investigation_evidence.c.facts,
+        )
+        .where(investigation_evidence.c.investigation_id == investigation_id)
+        .order_by(investigation_evidence.c.position)
+        .limit(MAX_EVIDENCE)
+    ).mappings()
+    return tuple(Evidence(**row) for row in rows)
 
 
 def finish_investigation(
