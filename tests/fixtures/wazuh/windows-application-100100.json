@@ -1,0 +1,29 @@
+{
+  "timestamp": "2026-12-31T16:01:02.417+0000",
+  "id": "1798732862.1",
+  "rule": {
+    "id": "100100",
+    "level": 5,
+    "description": "Tano lab Windows Application test event",
+    "groups": [
+      "tano_lab"
+    ]
+  },
+  "agent": {
+    "id": "001",
+    "name": "tano-windows-lab"
+  },
+  "decoder": {
+    "name": "windows_eventchannel"
+  },
+  "data": {
+    "win": {
+      "system": {
+        "providerName": "TanoLab",
+        "eventID": "100",
+        "channel": "Application",
+        "systemTime": "2026-12-31T16:01:02.2387829Z"
+      }
+    }
+  }
+}
