@@ -17,10 +17,10 @@ from tano.modules.playbooks.application.approvals import (
     require_pending, simulation_binding,
 )
 from tano.modules.playbooks.application.execution import (
-    ExecutionConflict, ExecutionRequest, ExecutionStorageUnavailable, SimulationExecution,
+    ExecutionConflict, ExecutionRequest, ExecutionStorageUnavailable, SimulationExecution, VerificationStatus,
     require_executable_approval, require_execution_access,
 )
-from tano.modules.playbooks.infrastructure.simulator import contain_demo_session
+from tano.modules.playbooks.infrastructure.simulator import contain_demo_session, verify_demo_session
 
 
 approvals = Table(
@@ -63,6 +63,7 @@ response_actions = Table(
     Column("correlation_id", Uuid, nullable=False),
     Column("status", String(16), nullable=False),
     Column("verification_status", String(16), nullable=False),
+    Column("verification_checked_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("finished_at", DateTime(timezone=True)),
     CheckConstraint(
@@ -70,7 +71,13 @@ response_actions = Table(
         "(status = 'succeeded' AND finished_at IS NOT NULL AND finished_at >= created_at)",
         name="ck_response_actions_status",
     ),
-    CheckConstraint("verification_status = 'unavailable'", name="ck_response_actions_verification"),
+    CheckConstraint(
+        "verification_status IN ('verified', 'failed', 'unavailable') AND "
+        "((verification_status = 'unavailable' AND verification_checked_at IS NULL) OR "
+        "(verification_checked_at IS NOT NULL AND status = 'succeeded' "
+        "AND verification_checked_at >= finished_at))",
+        name="ck_response_actions_verification",
+    ),
 )
 
 
@@ -160,33 +167,73 @@ def execute_simulation(
     require_execution_access(actor, enabled)
     try:
         with engine.begin() as connection:
-            approval = _approval(connection, approval_id, lock=True)
-            incident_id = approval.binding.preconditions.incident_id
-            version = _incident_version(connection, incident_id, lock=True)
-            now = connection.scalar(select(func.clock_timestamp()))
-            require_executable_approval(approval, request, now, version, authorized_approvers)
-
-            previous = connection.execute(select(response_actions).where(
-                response_actions.c.incident_id == incident_id,
-            )).mappings().one_or_none()
-            if previous is not None:
-                if previous["approval_id"] != approval_id:
-                    raise ExecutionConflict("simulation_already_contained")
-                if previous["status"] != "succeeded":
-                    raise ExecutionConflict("simulation_outcome_unconfirmed")
-                return SimulationExecution.model_validate(previous)
-
-            execution_id = uuid4()
-            connection.execute(response_actions.insert().values(
-                id=execution_id, approval_id=approval_id, incident_id=incident_id, executed_by=actor.id,
-                correlation_id=trace, status="running", verification_status="unavailable", created_at=now,
-            ))
-            contain_demo_session(connection, incident_id, execution_id)
-            outcome = connection.execute(response_actions.update().where(
-                response_actions.c.id == execution_id,
-            ).values(
-                status="succeeded", finished_at=func.greatest(response_actions.c.created_at, func.clock_timestamp()),
-            ).returning(*response_actions.c)).mappings().one()
-            return SimulationExecution.model_validate(outcome)
+            execution = _execute_once(connection, approval_id, request, actor.id, trace, authorized_approvers)
+        if execution.verification_checked_at is not None:
+            return execution
+        with engine.begin() as connection:
+            return _verify_once(connection, execution.id)
     except SQLAlchemyError:
         raise ExecutionStorageUnavailable from None
+
+
+def _execute_once(
+    connection: Connection,
+    approval_id: UUID,
+    request: ExecutionRequest,
+    actor: str,
+    trace: UUID,
+    authorized_approvers: Set[str],
+) -> SimulationExecution:
+    approval = _approval(connection, approval_id, lock=True)
+    incident_id = approval.binding.preconditions.incident_id
+    version = _incident_version(connection, incident_id, lock=True)
+    now = connection.scalar(select(func.clock_timestamp()))
+    require_executable_approval(approval, request, now, version, authorized_approvers)
+
+    previous = connection.execute(select(response_actions).where(
+        response_actions.c.incident_id == incident_id,
+    )).mappings().one_or_none()
+    if previous is not None:
+        if previous["approval_id"] != approval_id:
+            raise ExecutionConflict("simulation_already_contained")
+        if previous["status"] != "succeeded":
+            raise ExecutionConflict("simulation_outcome_unconfirmed")
+        return SimulationExecution.model_validate(previous)
+
+    execution_id = uuid4()
+    connection.execute(response_actions.insert().values(
+        id=execution_id, approval_id=approval_id, incident_id=incident_id, executed_by=actor,
+        correlation_id=trace, status="running", verification_status="unavailable", created_at=now,
+    ))
+    contain_demo_session(connection, incident_id, execution_id)
+    outcome = connection.execute(response_actions.update().where(
+        response_actions.c.id == execution_id,
+    ).values(
+        status="succeeded", finished_at=func.greatest(response_actions.c.created_at, func.clock_timestamp()),
+    ).returning(*response_actions.c)).mappings().one()
+    return SimulationExecution.model_validate(outcome)
+
+
+def _verify_once(connection: Connection, execution_id: UUID) -> SimulationExecution:
+    row = connection.execute(select(response_actions).where(
+        response_actions.c.id == execution_id,
+    ).with_for_update()).mappings().one()
+    execution = SimulationExecution.model_validate(row)
+    if execution.verification_checked_at is not None:
+        return execution
+
+    status: VerificationStatus
+    try:
+        with connection.begin_nested():
+            matched = verify_demo_session(connection, execution.incident_id, execution.id)
+        status = "verified" if matched else "failed"
+    except SQLAlchemyError:
+        status = "unavailable"
+
+    outcome = connection.execute(response_actions.update().where(
+        response_actions.c.id == execution.id,
+    ).values(
+        verification_status=status,
+        verification_checked_at=func.greatest(response_actions.c.finished_at, func.clock_timestamp()),
+    ).returning(*response_actions.c)).mappings().one()
+    return SimulationExecution.model_validate(outcome)
