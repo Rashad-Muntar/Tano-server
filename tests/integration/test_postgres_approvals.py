@@ -459,6 +459,71 @@ def test_failed_or_unavailable_readback_is_persisted_and_replayed(executing_lab,
     assert replay.status_code == 200 and replay.json() == result
 
 
+def test_reconciliation_repairs_unavailable_readback_without_dispatch(executing_lab, lab, monkeypatch):
+    client, owner = executing_lab
+    disabled_client, _, _ = lab
+    receipt, route = request_approval(client, open_incident(owner))
+    binding = receipt.json()["binding"]
+    body = {"binding": binding}
+    endpoint = f"{route}/reconcile"
+    approve(client, route, binding)
+
+    assert client.post(endpoint, json=body).status_code == 401
+    assert client.post(endpoint, headers=REVIEWER, json=body).status_code == 403
+    missing = client.post(endpoint, headers=EXECUTOR, json=body)
+    assert missing.status_code == 409 and missing.json()["error"] == "simulation_execution_not_recorded"
+
+    def unavailable(connection, *_):
+        connection.execute(text("SELECT 1 / 0"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(playbook_store, "verify_demo_session", unavailable)
+        executed = client.post(f"{route}/execute", headers=EXECUTOR, json=body)
+    assert executed.status_code == 200 and executed.json()["verification_status"] == "unavailable"
+    action_id = UUID(executed.json()["id"])
+
+    def unexpected_write(*_):
+        pytest.fail("Reconciliation must never dispatch containment.")
+
+    monkeypatch.setattr(playbook_store, "contain_demo_session", unexpected_write)
+    mismatched = client.post(endpoint, headers=EXECUTOR, json={"binding": {**binding, "target": "other"}})
+    assert mismatched.status_code == 409 and mismatched.json()["error"] == "approval_binding_mismatch"
+    reconciled = disabled_client.post(endpoint, headers=EXECUTOR, json=body)
+    assert reconciled.status_code == 200 and reconciled.json()["id"] == str(action_id)
+    assert reconciled.json()["verification_status"] == "verified"
+    replay = disabled_client.post(endpoint, headers=EXECUTOR, json=body)
+    assert replay.json() == reconciled.json()
+
+    with owner.connect() as connection:
+        writes = connection.scalar(select(func.count()).select_from(audit_events).where(
+            audit_events.c.resource_id == action_id, audit_events.c.action == "tool.simulator_write",
+        ))
+        assert writes == 1
+
+
+def test_reconciliation_holds_unknown_receipt(executing_lab, monkeypatch):
+    client, owner = executing_lab
+    receipt, route = request_approval(client, open_incident(owner))
+    binding = receipt.json()["binding"]
+    approve(client, route, binding)
+    incident_id = UUID(binding["preconditions"]["incident_id"])
+    with owner.begin() as connection:
+        connection.execute(response_actions.insert().values(
+            id=uuid4(), approval_id=UUID(receipt.json()["id"]), incident_id=incident_id,
+            executed_by="executor", correlation_id=uuid4(), status="running",
+            verification_status="unavailable", created_at=func.clock_timestamp(),
+        ))
+
+    def unexpected_action(*_):
+        pytest.fail("An unknown outcome must not call the simulator.")
+
+    monkeypatch.setattr(playbook_store, "contain_demo_session", unexpected_action)
+    monkeypatch.setattr(playbook_store, "verify_demo_session", unexpected_action)
+    for operation in ("execute", "reconcile"):
+        response = client.post(f"{route}/{operation}", headers=EXECUTOR, json={"binding": binding})
+        assert response.status_code == 409 and response.json()["error"] == "simulation_outcome_unconfirmed"
+
+
 def test_verification_storage_error_leaves_execution_committed(executing_lab, monkeypatch):
     client, owner = executing_lab
     receipt, route = request_approval(client, open_incident(owner))

@@ -20,10 +20,12 @@ from tano.modules.ingestion.api.routes import wazuh_router
 from tano.modules.ingestion.application.ingest import ingest_and_schedule
 from tano.modules.ingestion.infrastructure.postgres import store_event
 from tano.modules.investigation.api.routes import investigation_router
-from tano.modules.investigation.infrastructure.postgres import dashboard_metrics, read_investigation, start_investigation
+from tano.modules.investigation.infrastructure.postgres import (
+    dashboard_metrics, read_investigation, retry_investigation, start_investigation,
+)
 from tano.modules.playbooks.api.routes import approval_router
 from tano.modules.playbooks.infrastructure.postgres import (
-    create_approval, decide_approval, execute_simulation, list_approvals, read_approval,
+    create_approval, decide_approval, execute_simulation, list_approvals, read_approval, reconcile_simulation,
 )
 
 
@@ -103,12 +105,13 @@ def configure_incidents(app: FastAPI) -> None:
             audit_failure=audit_denial,
         ),
         audit_denial, list_requests=partial(list_approvals, engine),
+        reconcile=partial(reconcile_simulation, engine, audit=append_event),
     ))
     broker = create_broker()
     app.include_router(investigation_router(
         registry.authenticate, partial(start_investigation, engine, audit=append_event),
         partial(read_investigation, engine), partial(enqueue_investigation, broker),
-        audit_denial,
+        audit_denial, retry=partial(retry_investigation, engine, audit=append_event),
     ))
 
     @app.get("/api/v1/dashboard-health")

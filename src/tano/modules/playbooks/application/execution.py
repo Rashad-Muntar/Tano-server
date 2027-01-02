@@ -11,6 +11,7 @@ from tano.modules.playbooks.application.approvals import ActionBinding, Approval
 ExecutionConflictCode = Literal[
     "approval_binding_mismatch", "approval_not_approved", "approval_expired",
     "approval_invalidated", "simulation_already_contained", "simulation_outcome_unconfirmed",
+    "simulation_execution_not_recorded",
 ]
 ExecutionPermissionCode = Literal[
     "execution_permission_denied", "simulation_execution_disabled", "approver_permission_invalid",

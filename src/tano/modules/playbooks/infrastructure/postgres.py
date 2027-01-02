@@ -147,7 +147,8 @@ def read_approval(engine: Engine, approval_id: UUID) -> ApprovalView:
 def list_approvals(engine: Engine, requester: str | None, offset: int) -> dict:
     incidents = metadata.tables["incidents"]
     execution_columns = (
-        response_actions.c.executed_by, response_actions.c.finished_at, response_actions.c.verification_status,
+        response_actions.c.status.label("execution_status"), response_actions.c.executed_by,
+        response_actions.c.finished_at, response_actions.c.verification_status,
         response_actions.c.correlation_id.label("execution_correlation_id"),
     )
     query = (
@@ -232,6 +233,33 @@ def execute_simulation(
         raise ExecutionStorageUnavailable from None
 
 
+def reconcile_simulation(
+    engine: Engine, approval_id: UUID, request: ExecutionRequest, actor: Analyst, trace: UUID,
+    *, audit: AuditWriter | None = None,
+) -> SimulationExecution:
+    if "playbook:execute" not in actor.permissions:
+        raise ExecutionPermissionDenied("execution_permission_denied")
+    try:
+        with engine.begin() as connection:
+            # Serialize with an in-flight execution before interpreting an absent receipt.
+            approval = _approval(connection, approval_id, lock=True)
+            if request.binding != approval.binding:
+                raise ExecutionConflict("approval_binding_mismatch")
+            row = connection.execute(select(response_actions).where(
+                response_actions.c.approval_id == approval_id,
+            )).mappings().one_or_none()
+            if row is None:
+                raise ExecutionConflict("simulation_execution_not_recorded")
+            if row["status"] != "succeeded":
+                raise ExecutionConflict("simulation_outcome_unconfirmed")
+            execution = _verify_once(connection, row["id"], audit, reconcile_trace=trace)
+            emit(audit, connection, "analyst", actor.id, "response.reconcile", "execution",
+                 execution.id, trace, execution.verification_status)
+            return execution
+    except SQLAlchemyError:
+        raise ExecutionStorageUnavailable from None
+
+
 def _execute_once(
     connection: Connection,
     approval_id: UUID,
@@ -280,12 +308,16 @@ def _execute_once(
     return SimulationExecution.model_validate(outcome)
 
 
-def _verify_once(connection: Connection, execution_id: UUID, audit: AuditWriter | None) -> SimulationExecution:
+def _verify_once(
+    connection: Connection, execution_id: UUID, audit: AuditWriter | None, *, reconcile_trace: UUID | None = None,
+) -> SimulationExecution:
     row = connection.execute(select(response_actions).where(
         response_actions.c.id == execution_id,
     ).with_for_update()).mappings().one()
     execution = SimulationExecution.model_validate(row)
-    if execution.verification_checked_at is not None:
+    if execution.verification_checked_at is not None and (
+        reconcile_trace is None or execution.verification_status != "unavailable"
+    ):
         return execution
 
     status: VerificationStatus
@@ -302,8 +334,9 @@ def _verify_once(connection: Connection, execution_id: UUID, audit: AuditWriter 
         verification_status=status,
         verification_checked_at=func.greatest(response_actions.c.finished_at, func.clock_timestamp()),
     ).returning(*response_actions.c)).mappings().one()
+    trace = reconcile_trace or execution.correlation_id
     emit(audit, connection, "service", "lab-simulator", "tool.simulator_read", "execution",
-         execution.id, execution.correlation_id, status)
+         execution.id, trace, status)
     emit(audit, connection, "service", "lab-simulator", "response.verify", "execution",
-         execution.id, execution.correlation_id, status)
+         execution.id, trace, status)
     return SimulationExecution.model_validate(outcome)

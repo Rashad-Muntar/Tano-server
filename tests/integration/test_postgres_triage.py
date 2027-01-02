@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -14,9 +15,9 @@ from tano.modules.agents.triage.agent import ModelResult, TriageOutput
 from tano.modules.incidents.infrastructure.postgres import incident_events, incidents
 from tano.modules.ingestion.api.schemas import WazuhAlert
 from tano.modules.ingestion.infrastructure.postgres import store_event
-from tano.modules.investigation.application.workflow import run_triage
+from tano.modules.investigation.application.workflow import InvestigationRetryConflict, run_triage
 from tano.modules.investigation.infrastructure.postgres import (
-    claim_investigation, finish_investigation, read_investigation, start_investigation,
+    claim_investigation, finish_investigation, investigations, read_investigation, retry_investigation, start_investigation,
 )
 from tano.processing import process_event
 
@@ -57,14 +58,17 @@ def test_scoped_roles_persist_one_run_and_report_with_four_stored_evidence_rows(
                 "SELECT has_table_privilege(current_user, 'investigation_evidence', 'UPDATE')"
             )).scalar_one()
         other = start_investigation(analyst, other_incident_id, "lead", uuid4())
-        other_evidence = claim_investigation(worker, other.id)
-        assert other_evidence is not None and len(other_evidence) == 1
+        other_claim = claim_investigation(worker, other.id)
+        assert other_claim is not None
+        _, other_evidence = other_claim
+        assert len(other_evidence) == 1
         assert other_evidence[0].event_id == unrelated_id
 
         run = start_investigation(analyst, incident_id, "lead", uuid4())
         assert start_investigation(analyst, incident_id, "lead", uuid4()).id == run.id
-        evidence = claim_investigation(worker, run.id)
-        assert evidence is not None
+        claim = claim_investigation(worker, run.id)
+        assert claim is not None
+        started_at, evidence = claim
         assert len(evidence) == 4 and all(item.event_id in event_ids for item in evidence)
         assert claim_investigation(worker, run.id) is None
         assert read_investigation(analyst, incident_id).status == "running"
@@ -76,8 +80,37 @@ def test_scoped_roles_persist_one_run_and_report_with_four_stored_evidence_rows(
             "follow_up": "Review authorized host evidence",
         })
         report = run_triage(evidence, lambda *_: ModelResult(output, 80, 42, 50))
-        finish_investigation(worker, run.id, result=report)
-        finish_investigation(worker, run.id, error="late_failure")
+        finish_investigation(worker, run.id, started_at, error="model_timeout")
+        failed = read_investigation(analyst, incident_id)
+        assert failed.error == "model_timeout" and failed.retryable
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            retries = list(pool.map(lambda _: retry_investigation(analyst, incident_id, "lead", uuid4()), range(2)))
+        assert all(retry.id == run.id and retry.prior_failure == "model_timeout" for retry in retries)
+        new_claim = claim_investigation(worker, run.id)
+        assert new_claim is not None
+        new_started_at, new_evidence = new_claim
+        assert new_started_at != started_at and new_evidence == evidence
+        assert claim_investigation(worker, run.id) is None
+        finish_investigation(worker, run.id, started_at, result=report)
+        assert read_investigation(analyst, incident_id).status == "running"
+        finish_investigation(worker, run.id, new_started_at, result=report)
+        assert retry_investigation(analyst, incident_id, "lead", uuid4()).status == "completed"
+
+        with owner.begin() as connection:
+            connection.execute(investigations.update().where(investigations.c.id == other.id).values(
+                started_at=text("clock_timestamp() - interval '3 minutes'"),
+            ))
+        interrupted = read_investigation(analyst, other_incident_id)
+        assert interrupted.retryable and interrupted.error == "worker_interrupted"
+        recovered = retry_investigation(analyst, other_incident_id, "lead", uuid4())
+        assert recovered.id == other.id and recovered.prior_failure == "worker_interrupted"
+        recovered_claim = claim_investigation(worker, other.id)
+        assert recovered_claim is not None
+        finish_investigation(worker, other.id, recovered_claim[0], error="model_unavailable")
+        assert not read_investigation(analyst, other_incident_id).retryable
+        with pytest.raises(InvestigationRetryConflict):
+            retry_investigation(analyst, other_incident_id, "lead", uuid4())
         saved = read_investigation(analyst, incident_id)
         assert saved.status == "completed" and saved.model == "llama3.2:3b"
         assert saved.report == report.report

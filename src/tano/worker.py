@@ -35,30 +35,33 @@ def detect_event(task, event_id: str) -> None:
 def investigate(task, investigation_id: str) -> None:
     identity = UUID(investigation_id)
     try:
-        evidence = claim_investigation(engine, identity, audit=append_event)
-        if evidence is None:
+        claim = claim_investigation(engine, identity, audit=append_event)
+        if claim is None:
             return
+        started_at, evidence = claim
 
         def infer_for_run(selected, priority):
-            audit_model_use(engine, identity, "started", append_event)
+            audit_model_use(engine, identity, started_at, "started", append_event)
             try:
                 model_result = infer(os.getenv("TANO_OLLAMA_URL", ""), selected, priority)
             except Exception:
-                audit_model_use(engine, identity, "failed", append_event)
+                audit_model_use(engine, identity, started_at, "failed", append_event)
                 raise
-            audit_model_use(engine, identity, "succeeded", append_event)
+            audit_model_use(engine, identity, started_at, "succeeded", append_event)
             return model_result
 
         try:
             result = run_triage(evidence, infer_for_run)
+        except OperationalError:
+            raise
         except TriageFailed as exc:
-            finish_investigation(engine, identity, error=str(exc), audit=append_event)
+            finish_investigation(engine, identity, started_at, error=str(exc), audit=append_event)
             logger.warning("Triage failed investigation_id=%s reason=%s", identity, str(exc))
         except Exception:
-            finish_investigation(engine, identity, error="triage_failed", audit=append_event)
+            finish_investigation(engine, identity, started_at, error="triage_failed", audit=append_event)
             logger.error("Triage failed investigation_id=%s", identity)
         else:
-            finish_investigation(engine, identity, result=result, audit=append_event)
+            finish_investigation(engine, identity, started_at, result=result, audit=append_event)
             logger.info("Triage completed investigation_id=%s", identity)
     except OperationalError:
         logger.warning("Triage database unavailable investigation_id=%s", identity)

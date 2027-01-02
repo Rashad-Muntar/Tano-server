@@ -15,6 +15,8 @@ from tano.modules.agents.triage.agent import (
 )
 from tano.modules.investigation.application.report import assemble_report
 
+RECOVERABLE_ERRORS = frozenset({"model_unavailable", "model_timeout", "worker_interrupted"})
+
 InferTriage = Callable[[tuple[Evidence, ...], str], ModelResult]
 
 
@@ -24,6 +26,10 @@ class InvestigationNotFound(Exception):
 
 class InvestigationIneligible(Exception):
     """Only open incidents with linked evidence can start triage."""
+
+
+class InvestigationRetryConflict(Exception):
+    """The investigation cannot be recovered safely."""
 
 
 class InvestigationUnavailable(Exception):
@@ -44,6 +50,11 @@ class Investigation:
     input_tokens: int | None
     output_tokens: int | None
     elapsed_ms: int | None
+    prior_failure: str | None = None
+
+    @property
+    def retryable(self) -> bool:
+        return self.status == "failed" and self.prior_failure is None and self.error in RECOVERABLE_ERRORS
 
 
 @dataclass(frozen=True, slots=True)
