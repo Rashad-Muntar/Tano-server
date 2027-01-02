@@ -20,7 +20,7 @@ Set-Content -LiteralPath .secrets/wazuh-token -Value $token -Encoding ascii
 
 ```
 
-Before starting Compose, add the [worker and broker secrets](wazuh-correlation.md#start-the-worker-and-broker). The migration task uses the schema owner. The API role can insert events and read identity columns. A separate database owner is required to inspect raw bytes or maintain the stored rows. The Wazuh bearer token is separate from these database credentials and from agent enrollment. The API and database publish no host ports. HTTP between Wazuh and Tano stays on a private Docker network.
+Before starting Compose, add the [worker and broker secrets](wazuh-correlation.md#start-the-worker-and-broker). The migration task uses the schema owner. The API role can insert events and read identity columns. A separate database owner is required to inspect raw bytes or maintain the stored rows. The Wazuh bearer token is separate from these database credentials and from agent enrollment. The API and dashboard bind to loopback in Compose. PostgreSQL stays on the internal storage network, and Wazuh reaches Tano on the private webhook network.
 
 ## Deliver and replay a real alert
 
