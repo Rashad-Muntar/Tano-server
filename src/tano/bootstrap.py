@@ -23,6 +23,7 @@ from tano.modules.investigation.api.routes import investigation_router
 from tano.modules.investigation.infrastructure.postgres import (
     dashboard_metrics, read_investigation, retry_investigation, start_investigation,
 )
+from tano.modules.observability.metrics import metrics_router
 from tano.modules.playbooks.api.routes import approval_router
 from tano.modules.playbooks.infrastructure.postgres import (
     create_approval, decide_approval, execute_simulation, list_approvals, read_approval, reconcile_simulation,
@@ -113,6 +114,13 @@ def configure_incidents(app: FastAPI) -> None:
         partial(read_investigation, engine), partial(enqueue_investigation, broker),
         audit_denial, retry=partial(retry_investigation, engine, audit=append_event),
     ))
+
+    metrics_token_file = os.getenv("TANO_METRICS_TOKEN_FILE")
+    if metrics_token_file:
+        app.include_router(metrics_router(
+            metrics_token_file, partial(dashboard_metrics, engine), partial(queue_depth, broker),
+            lambda token: token == wazuh_token or registry.authenticate(["Bearer " + token.decode("ascii")]) is not None,
+        ))
 
     @app.get("/api/v1/dashboard-health")
     def dashboard_health(request: Request) -> JSONResponse:

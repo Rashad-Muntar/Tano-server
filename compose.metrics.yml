@@ -1,0 +1,61 @@
+services:
+  api:
+    environment:
+      TANO_METRICS_TOKEN_FILE: /run/secrets/metrics_token
+    secrets:
+      - metrics_token
+    networks:
+      metrics:
+
+  prometheus:
+    profiles: [metrics]
+    image: prom/prometheus:v3.13.4@sha256:87861b8cf91579109319ebc300f3f1060e6da9c05d6ae8ad15a20c879e84e32e
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=256MB
+    volumes:
+      - ./docker/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    secrets:
+      - metrics_token
+    networks:
+      - metrics
+
+  grafana:
+    profiles: [metrics]
+    image: grafana/grafana:13.2.5@sha256:9f7aa1e1e3246aade5792d35a738049f7f32f89cd51d1956cf426a4e86268a84
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    secrets:
+      - grafana_admin_password
+    volumes:
+      - ./docker/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/observability/grafana/dashboard.json:/etc/grafana/dashboards/tano.json:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${TANO_GRAFANA_PORT:-3000}:3000"
+    networks:
+      - metrics
+      - dashboard
+
+secrets:
+  metrics_token:
+    file: .secrets/metrics-token
+  grafana_admin_password:
+    file: .secrets/grafana-admin-password
+
+networks:
+  metrics:
+    internal: true
+
+volumes:
+  prometheus-data:
+  grafana-data:
