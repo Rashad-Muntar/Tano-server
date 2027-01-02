@@ -50,10 +50,12 @@ services:
     environment:
       TANO_DATABASE_URL_FILE: /run/secrets/migration_url
       TANO_WORKER_PASSWORD_FILE: /run/secrets/worker_password
+      TANO_INCIDENT_PASSWORD_FILE: /run/secrets/incident_password
     secrets:
       - migration_url
       - worker_password
-    command: ["/bin/sh", "-ec", ".venv/bin/python -m tano.provision_worker && exec .venv/bin/alembic upgrade head"]
+      - incident_password
+    command: ["/bin/sh", "-ec", ".venv/bin/python -m tano.provision_roles && exec .venv/bin/alembic upgrade head"]
     networks:
       - storage
 
@@ -67,10 +69,14 @@ services:
     environment:
       TANO_DATABASE_URL_FILE: /run/secrets/database_url
       TANO_WAZUH_TOKEN_FILE: /run/secrets/wazuh_token
+      TANO_ANALYSTS_FILE: /run/secrets/analysts
+      TANO_INCIDENT_DATABASE_URL_FILE: /run/secrets/incident_database_url
       TANO_BROKER_URL_FILE: /run/secrets/broker_url
     secrets:
       - database_url
       - wazuh_token
+      - analysts
+      - incident_database_url
       - broker_url
     command: [".venv/bin/uvicorn", "tano.main:app", "--host", "0.0.0.0", "--port", "8000"]
     networks:
@@ -120,6 +126,12 @@ secrets:
     file: .secrets/worker-url
   broker_url:
     file: .secrets/broker-url
+  incident_password:
+    file: .secrets/incident-password
+  incident_database_url:
+    file: .secrets/incident-database-url
+  analysts:
+    file: .secrets/analysts.json
   redis_config:
     file: .secrets/redis.conf
 

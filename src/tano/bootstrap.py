@@ -9,6 +9,9 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 from tano.messaging import create_broker, enqueue_event
+from tano.modules.incidents.api.credentials import load_analysts
+from tano.modules.incidents.api.routes import incident_router
+from tano.modules.incidents.infrastructure.postgres import mutate_incident
 from tano.modules.ingestion.api.routes import wazuh_router
 from tano.modules.ingestion.application.ingest import ingest_and_schedule
 from tano.modules.ingestion.infrastructure.postgres import store_event
@@ -58,3 +61,18 @@ def configure_ingestion(app: FastAPI) -> None:
         schedule=partial(enqueue_event, broker),
     )
     app.include_router(wazuh_router(token, write_event))
+
+
+def configure_incidents(app: FastAPI) -> None:
+    analyst_file = os.getenv("TANO_ANALYSTS_FILE")
+    url_file = os.getenv("TANO_INCIDENT_DATABASE_URL_FILE")
+    if not analyst_file and not url_file:
+        return
+    if not analyst_file or not url_file:
+        raise RuntimeError("Incident changes require both analyst and incident database settings")
+
+    wazuh_file = os.getenv("TANO_WAZUH_TOKEN_FILE")
+    wazuh_token = Path(wazuh_file).read_bytes().strip() if wazuh_file else None
+    registry = load_analysts(analyst_file, wazuh_token)
+    engine = database_engine(url_file)
+    app.include_router(incident_router(registry, partial(mutate_incident, engine)))

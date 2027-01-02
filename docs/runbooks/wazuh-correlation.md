@@ -18,10 +18,9 @@ Set-Content -LiteralPath .secrets/worker-password -Value $worker -Encoding ascii
 Set-Content -LiteralPath .secrets/worker-url -Value "postgresql+psycopg://tano_worker:${worker}@db:5432/tano" -Encoding ascii
 Set-Content -LiteralPath .secrets/redis.conf -Value @('appendonly yes', "requirepass $broker") -Encoding ascii
 Set-Content -LiteralPath .secrets/broker-url -Value "redis://:${broker}@broker:6379/0" -Encoding ascii
-docker compose up -d --build --wait
 ```
 
-The worker uses separate PostgreSQL credentials and reads only the normalized fields needed for detection. Redis is an authenticated broker on its own internal network. Wazuh continues to reach the API through the existing private webhook network.
+Before starting Compose, configure the [local analyst credentials](incident-lifecycle.md#configure-the-local-lab). The worker uses separate PostgreSQL credentials and reads only the normalized fields needed for detection. Redis is an authenticated broker on its own internal network. Wazuh continues to reach the API through the existing private webhook network.
 
 ## Verify correlation in the Windows lab
 
