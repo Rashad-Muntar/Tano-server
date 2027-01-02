@@ -144,6 +144,41 @@ def read_approval(engine: Engine, approval_id: UUID) -> ApprovalView:
         raise ApprovalStorageUnavailable from None
 
 
+def list_approvals(engine: Engine, requester: str | None, offset: int) -> dict:
+    incidents = metadata.tables["incidents"]
+    execution_columns = (
+        response_actions.c.executed_by, response_actions.c.finished_at, response_actions.c.verification_status,
+        response_actions.c.correlation_id.label("execution_correlation_id"),
+    )
+    query = (
+        select(
+            *view_columns, approvals.c.incident_id, incidents.c.status.label("incident_status"),
+            incidents.c.updated_at, func.statement_timestamp().label("observed_at"), *execution_columns,
+        )
+        .select_from(approvals.join(incidents).outerjoin(response_actions, response_actions.c.approval_id == approvals.c.id))
+        .order_by(approvals.c.created_at.desc(), approvals.c.id.desc()).offset(offset).limit(51)
+    )
+    if requester is not None:
+        query = query.where(approvals.c.requested_by == requester)
+    try:
+        with engine.connect() as connection:
+            rows = connection.execute(query).mappings().all()
+            entries = []
+            for row in rows[:50]:
+                approval = Approval.model_validate({column.key: row[column.key] for column in view_columns})
+                valid_incident = approval.binding.preconditions.incident_id == row["incident_id"]
+                version = row["updated_at"] if row["incident_status"] == "open" and valid_incident else None
+                entries.append({
+                    **approval.model_dump(),
+                    "status": approval_status(approval, row["observed_at"], version),
+                    "execution": {column.key: row[column.key] for column in execution_columns}
+                    if row["executed_by"] is not None else None,
+                })
+            return {"approvals": entries, "has_more": len(rows) > 50}
+    except SQLAlchemyError:
+        raise ApprovalStorageUnavailable from None
+
+
 def decide_approval(
     engine: Engine, approval_id: UUID, request: ApprovalDecision, actor: str, trace: UUID,
     *, audit: AuditWriter | None = None,

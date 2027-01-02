@@ -1,9 +1,10 @@
 import logging
 from collections.abc import Callable
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -31,6 +32,7 @@ def approval_router(
     decide: Callable[[UUID, ApprovalDecision, str, UUID], ApprovalView],
     execute: Callable[[UUID, ExecutionRequest, Analyst, UUID], SimulationExecution],
     audit_denial: AuditSink | None = None,
+    *, list_requests: Callable[[str | None, int], dict] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
 
@@ -127,6 +129,28 @@ def approval_router(
     @router.post("/incidents/{incident_id}/approvals")
     async def request_approval(request: Request, incident_id: str) -> JSONResponse:
         return await handle(request, incident_id, "create")
+
+    if list_requests is not None:
+        @router.get("/approvals")
+        def approval_history(request: Request, offset: Annotated[int, Query(ge=0, le=10000)] = 0) -> JSONResponse:
+            actor = authenticate(request.headers.getlist("authorization"))
+            if actor is None or not actor.permissions.intersection({"approval:request", "approval:decide"}):
+                status = 403 if actor else 401
+                trace = uuid4()
+                record_denial(
+                    audit_denial, "analyst" if actor else "anonymous", actor.id if actor else "anonymous",
+                    "approval.read", "approval", None, trace, status,
+                )
+                headers = {"X-Correlation-ID": str(trace)}
+                if actor is None:
+                    headers["WWW-Authenticate"] = "Bearer"
+                raise HTTPException(status, "approval_permission_denied" if actor else "unauthorized", headers=headers)
+            requester = None if "approval:decide" in actor.permissions else actor.id
+            try:
+                result = list_requests(requester, offset)
+            except ApprovalStorageUnavailable:
+                raise HTTPException(503, "approval_storage_unavailable") from None
+            return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
 
     @router.get("/approvals/{approval_id}")
     async def get_approval(request: Request, approval_id: str) -> JSONResponse:

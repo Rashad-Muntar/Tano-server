@@ -9,7 +9,7 @@ ActorType = Literal["analyst", "service", "anonymous"]
 ResourceType = Literal["event", "incident", "investigation", "approval", "execution", "audit"]
 AuditAction = Literal[
     "ingestion.receive", "detection.process", "incident.open", "incident.link", "incident:assign", "incident:update",
-    "incident:close", "investigation:start", "investigation:read", "investigation.run",
+    "incident:close", "incident.read", "investigation:start", "investigation:read", "investigation.run",
     "tool.evidence_read", "tool.ollama", "approval.request", "approval.read", "approval.decide",
     "response.execute", "tool.simulator_write", "response.verify", "tool.simulator_read", "audit.read",
 ]

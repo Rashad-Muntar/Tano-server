@@ -57,6 +57,33 @@ view_columns = tuple(
 )
 
 
+def dashboard_metrics(engine: Engine) -> dict:
+    events = metadata.tables["security_events"]
+    try:
+        with engine.connect() as connection:
+            latest = connection.execute(
+                select(events.c.occurred_at, events.c.ingested_at).where(events.c.source == "wazuh")
+                .order_by(events.c.ingested_at.desc(), events.c.id.desc()).limit(1)
+            ).one_or_none()
+            failed = connection.scalar(select(func.count()).select_from(investigations).where(
+                investigations.c.status == "failed",
+                investigations.c.finished_at >= func.now() - text("INTERVAL '24 hours'"),
+            ))
+            elapsed = connection.scalar(select(investigations.c.elapsed_ms).where(
+                investigations.c.status == "completed", investigations.c.elapsed_ms.is_not(None),
+            ).order_by(investigations.c.finished_at.desc(), investigations.c.id.desc()).limit(1))
+            return {
+                "postgres": "reachable",
+                "last_ingested_at": latest.ingested_at if latest else None,
+                "ingestion_lag_ms": round((latest.ingested_at - latest.occurred_at).total_seconds() * 1000)
+                if latest else None,
+                "failed_investigations_24h": failed,
+                "last_model_ms": elapsed,
+            }
+    except SQLAlchemyError:
+        return {"postgres": "unavailable"}
+
+
 def read_investigation(engine: Engine, incident_id: UUID) -> Investigation:
     try:
         with engine.connect() as connection:

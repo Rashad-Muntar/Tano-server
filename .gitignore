@@ -3,3 +3,5 @@ __pycache__/
 .pytest_cache/
 .secrets/
 .uv-cache/
+frontend/node_modules/
+frontend/dist/
