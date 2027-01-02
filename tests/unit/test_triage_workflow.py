@@ -16,7 +16,7 @@ def example_output(reference):
     })
 
 
-def test_one_node_resolves_only_scoped_citations_and_marks_uncited_claims():
+def test_workflow_uses_one_model_call_and_only_scoped_citations():
     evidence = Evidence(uuid4(), uuid4(), 1, {"severity": 5, "source": "wazuh", "rule_id": "100100", "occurred_at": "2026-12-31T16:01:02+00:00"})
     calls = []
 
@@ -32,6 +32,10 @@ def test_one_node_resolves_only_scoped_citations_and_marks_uncited_claims():
     assert report["unsupported_conclusions"]
     finding = report["log_analysis"]["findings"][0]
     assert finding["pattern"] == "single_alert" and finding["evidence_ids"] == [str(evidence.id)]
+    timeline = report["timeline"]
+    assert timeline["events"][0]["evidence_id"] == str(evidence.id)
+    assert timeline["events"][0]["event_id"] == str(evidence.event_id)
+    assert timeline["contradictions"] == [] and timeline["missing_information"]
 
 
 def test_out_of_scope_model_reference_is_rejected():
