@@ -1,5 +1,6 @@
 from collections.abc import Callable, Set
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
 from tano.modules.incidents.domain.lifecycle import (
@@ -7,10 +8,13 @@ from tano.modules.incidents.domain.lifecycle import (
 )
 
 
+AnalystPermission = IncidentPermission | Literal["investigation:start", "investigation:read"]
+
+
 @dataclass(frozen=True, slots=True)
 class Analyst:
     id: str
-    permissions: frozenset[IncidentPermission]
+    permissions: frozenset[AnalystPermission]
 
 
 IncidentWriter = Callable[[UUID, IncidentCommand, str, UUID], Incident]

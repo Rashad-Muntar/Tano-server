@@ -5,8 +5,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
-from tano.modules.incidents.application.lifecycle import Analyst
-from tano.modules.incidents.domain.lifecycle import IncidentPermission
+from tano.modules.incidents.application.lifecycle import Analyst, AnalystPermission
 
 AnalystId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
 
@@ -16,7 +15,7 @@ class AnalystEntry(BaseModel):
 
     id: AnalystId
     token: SecretStr
-    permissions: list[IncidentPermission]
+    permissions: list[AnalystPermission]
 
     @field_validator("token")
     @classmethod

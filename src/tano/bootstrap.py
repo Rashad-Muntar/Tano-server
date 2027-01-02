@@ -8,13 +8,15 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
-from tano.messaging import create_broker, enqueue_event
+from tano.messaging import create_broker, enqueue_event, enqueue_investigation
 from tano.modules.incidents.api.credentials import load_analysts
 from tano.modules.incidents.api.routes import incident_router
 from tano.modules.incidents.infrastructure.postgres import mutate_incident
 from tano.modules.ingestion.api.routes import wazuh_router
 from tano.modules.ingestion.application.ingest import ingest_and_schedule
 from tano.modules.ingestion.infrastructure.postgres import store_event
+from tano.modules.investigation.api.routes import investigation_router
+from tano.modules.investigation.infrastructure.postgres import read_investigation, start_investigation
 
 
 def database_url(path: str) -> URL:
@@ -76,3 +78,8 @@ def configure_incidents(app: FastAPI) -> None:
     registry = load_analysts(analyst_file, wazuh_token)
     engine = database_engine(url_file)
     app.include_router(incident_router(registry, partial(mutate_incident, engine)))
+    broker = create_broker()
+    app.include_router(investigation_router(
+        registry.authenticate, partial(start_investigation, engine),
+        partial(read_investigation, engine), partial(enqueue_investigation, broker),
+    ))

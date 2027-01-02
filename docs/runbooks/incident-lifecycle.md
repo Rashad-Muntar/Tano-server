@@ -16,7 +16,7 @@ $triageToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerat
 Set-Content -LiteralPath .secrets/incident-password -Value $incidentPassword -Encoding ascii
 Set-Content -LiteralPath .secrets/incident-database-url -Value "postgresql+psycopg://tano_incident_api:${incidentPassword}@db:5432/tano" -Encoding ascii
 @{analysts = @(
-    @{id = 'lab-lead'; token = $leadToken; permissions = @('incident:assign', 'incident:update', 'incident:close')},
+    @{id = 'lab-lead'; token = $leadToken; permissions = @('incident:assign', 'incident:update', 'incident:close', 'investigation:start', 'investigation:read')},
     @{id = 'lab-triage'; token = $triageToken; permissions = @('incident:update')}
 )} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath .secrets/analysts.json -Encoding ascii
 docker compose up -d --build --wait
@@ -45,3 +45,5 @@ Use `Authorization: Bearer <analyst-token>` and send `application/json` for assi
 Successful changes and their audit record commit together. Audit records contain the actor, incident, operation, timestamp, and correlation ID. The incident keeps its original alert links when assigned, edited, or closed. A later related alert can add an evidence link in the original correlation window while the incident stays closed and its severity and lifecycle timestamps are preserved.
 
 For HTTP and rule tests, run `uv run --locked pytest -q tests/contract tests/unit`. For PostgreSQL tests, use the separate `tano_test` database described in the [ingestion runbook](wazuh-ingestion.md) and run `docker compose run --rm -e TANO_RUN_POSTGRES_TEST=1 migrate .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration`.
+
+The [triage runbook](wazuh-triage.md) describes the separate investigation permissions and the local model setup.
