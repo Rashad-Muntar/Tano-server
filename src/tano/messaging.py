@@ -12,6 +12,8 @@ from tano.modules.ingestion.application.ingest import EventQueueUnavailable
 DETECTION_QUEUE = "tano-detection"
 DETECT_EVENT_TASK = "tano.detect_event"
 INVESTIGATE_TASK = "tano.investigate"
+# Allow bounded investigations to finish before Redis reclaims an unacknowledged delivery.
+VISIBILITY_TIMEOUT_SECONDS = 150
 
 
 def create_broker() -> Celery:
@@ -29,7 +31,11 @@ def create_broker() -> Celery:
         task_ignore_result=True,
         task_default_queue=DETECTION_QUEUE,
         broker_connection_max_retries=5,
-        broker_transport_options={"socket_connect_timeout": 2, "socket_timeout": 2},
+        broker_transport_options={
+            "socket_connect_timeout": 2,
+            "socket_timeout": 2,
+            "visibility_timeout": VISIBILITY_TIMEOUT_SECONDS,
+        },
         worker_prefetch_multiplier=1,
     )
     return broker

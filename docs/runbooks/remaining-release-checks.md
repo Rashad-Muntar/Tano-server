@@ -35,7 +35,19 @@ The expanded set contains 14 designed cases and four additional UTC correlation-
 
 Both client runs completed without HTTP failures. The steady queue matched the expected persisted counts on the first check, 1.45 seconds after ingestion ended. In the interruption run, bringing the worker back through Compose also started the migration dependency, so a direct restart of the isolated worker was used to shorten that wait. One event remained pending after the worker processed the rest. An authenticated replay returned that event's original ID and recovered it. The final interruption counts matched at 117.06 seconds from the start of post-ingestion verification, including the restart delay and manual replay. That extra recovery request is outside the 240-request latency sample.
 
-All 768 unique events persisted. The database confirmed 576 incident links for matched events and 192 ignored events. Each profile linked matched events to a single incident. Timely automatic recovery for an in-flight task interrupted during worker shutdown remains an open item.
+All 768 unique events persisted. The database confirmed 576 incident links for matched events and 192 ignored events. Each profile linked matched events to a single incident. This baseline exposed a gap in automatic recovery for an in-flight task interrupted during worker shutdown.
+
+## Automatic recovery after a forced worker stop
+
+The shared Celery Redis broker configuration uses a 150-second visibility timeout. This gives bounded investigations time to finish while allowing Redis to restore an unacknowledged delivery after a forced stop. Restoration runs on the broker transport's polling cycle, so 150 seconds is the eligibility threshold. Detection processes the pending event and writes its incident link in the same transaction.
+
+Reproduce on the isolated lab with simulation disabled:
+
+1. Leave Redis, PostgreSQL and the API running on the isolated Compose project. Stop the worker and run `python scripts/release_load.py --seconds 30 --rate 1 --no-replays` against the API on loopback port 8081. Save the reported run ID and expected counts.
+2. As the isolated database owner, start a transaction, take an exclusive lock with `LOCK TABLE event_processing IN ACCESS EXCLUSIVE MODE`, and hold it briefly while starting the worker. Wait for the worker log to show a detection task was received. While the lock is held, send SIGKILL to the isolated worker container. Release the lock and restart the worker. Keep Redis running throughout.
+3. Do not replay alerts. Check the worker logs for the same task ID being received again. Query the run's events and confirm every event reaches its expected outcome, each matched event has one incident link and each ignored event has zero links.
+
+In the isolated lab, the worker received the same Celery task ID again after restart. All 30 alerts completed with zero HTTP replays. PostgreSQL recorded 22 matched events with 22 incident links, eight ignored events with zero links, and zero pending events. The final counts first matched at 199 seconds after restart in the four-second polling check.
 
 ## Limits
 

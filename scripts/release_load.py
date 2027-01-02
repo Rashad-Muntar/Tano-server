@@ -22,6 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=180, choices=range(30, 301), metavar="30..300")
     parser.add_argument("--rate", type=int, default=4, choices=range(1, 6), metavar="1..5")
+    parser.add_argument("--no-replays", action="store_true", help="Submit every alert identity exactly once.")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -37,7 +38,7 @@ def main():
     for number in range(args.seconds * args.rate):
         time.sleep(max(0.0, started + number / args.rate - time.monotonic()))
         alert = deepcopy(fixture)
-        source_index = number - 1 if number % 5 == 4 else number
+        source_index = number - 1 if not args.no_replays and number % 5 == 4 else number
         benign = source_index % 4 == 0
         alert["id"] = f"release-{run_id}-{source_index}"
         alert["timestamp"] = now
