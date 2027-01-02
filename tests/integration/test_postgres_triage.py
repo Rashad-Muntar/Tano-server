@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 
 from tano.bootstrap import database_url
 from tano.modules.agents.triage.agent import ModelResult, TriageOutput
@@ -44,6 +44,22 @@ def test_scoped_roles_persist_one_run_and_report_with_four_stored_evidence_rows(
             incident_id = connection.execute(
                 select(incident_events.c.incident_id).where(incident_events.c.event_id == event_id)
             ).scalar_one()
+        unrelated = replace(event, asset_id=str(uuid4().int)[:16], source_event_id=f"triage-other-{uuid4()}")
+        unrelated_id = store_event(owner, unrelated, raw).event_id
+        assert process_event(worker, unrelated_id) == "matched"
+        with owner.connect() as connection:
+            other_incident_id = connection.execute(
+                select(incident_events.c.incident_id).where(incident_events.c.event_id == unrelated_id)
+            ).scalar_one()
+        with worker.connect() as connection:
+            assert not connection.execute(text(
+                "SELECT has_table_privilege(current_user, 'investigation_evidence', 'UPDATE')"
+            )).scalar_one()
+        other = start_investigation(analyst, other_incident_id, "lead", uuid4())
+        other_evidence = claim_investigation(worker, other.id)
+        assert other_evidence is not None and len(other_evidence) == 1
+        assert other_evidence[0].event_id == unrelated_id
+
         run = start_investigation(analyst, incident_id, "lead", uuid4())
         assert start_investigation(analyst, incident_id, "lead", uuid4()).id == run.id
         evidence = claim_investigation(worker, run.id)
@@ -65,6 +81,11 @@ def test_scoped_roles_persist_one_run_and_report_with_four_stored_evidence_rows(
         assert saved.status == "completed" and saved.model == "llama3.2:3b"
         assert saved.report == report.report
         assert saved.report["summary"]["evidence_ids"] == [str(evidence[0].id)]
+        finding = saved.report["log_analysis"]["findings"][0]
+        assert finding["pattern"] == "repeated_alerts"
+        assert finding["alert_count"] == 4
+        assert finding["evidence_ids"] == [str(item.id) for item in evidence]
+        assert str(other_evidence[0].id) not in finding["evidence_ids"]
         assert saved.report["unsupported_conclusions"] and saved.output_tokens == 42
     finally:
         for engine in (owner, worker, analyst):

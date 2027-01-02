@@ -17,7 +17,7 @@ def example_output(reference):
 
 
 def test_one_node_resolves_only_scoped_citations_and_marks_uncited_claims():
-    evidence = Evidence(uuid4(), uuid4(), 1, {"severity": 5, "source": "wazuh"})
+    evidence = Evidence(uuid4(), uuid4(), 1, {"severity": 5, "source": "wazuh", "rule_id": "100100", "occurred_at": "2026-12-31T16:01:02+00:00"})
     calls = []
 
     def infer(selected, priority):
@@ -30,6 +30,8 @@ def test_one_node_resolves_only_scoped_citations_and_marks_uncited_claims():
     assert report["facts"][0]["event_id"] == str(evidence.event_id)
     assert report["priority_rationale"]["evidence_ids"] == [str(evidence.id)]
     assert report["unsupported_conclusions"]
+    finding = report["log_analysis"]["findings"][0]
+    assert finding["pattern"] == "single_alert" and finding["evidence_ids"] == [str(evidence.id)]
 
 
 def test_out_of_scope_model_reference_is_rejected():

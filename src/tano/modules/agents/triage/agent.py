@@ -1,24 +1,11 @@
 from dataclasses import dataclass
 from typing import Annotated, Literal
-from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-MAX_EVIDENCE = 4
+from tano.modules.agents.evidence import Evidence
 Reference = Literal["E1", "E2", "E3", "E4"]
 ShortText = Annotated[str, Field(min_length=1, max_length=72)]
-
-
-@dataclass(frozen=True, slots=True)
-class Evidence:
-    id: UUID
-    event_id: UUID
-    position: int
-    facts: dict[str, str | int]
-
-    @property
-    def reference(self) -> str:
-        return f"E{self.position}"
 
 
 class TriageOutput(BaseModel):
