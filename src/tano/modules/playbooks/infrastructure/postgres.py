@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
 from tano.infrastructure.database import metadata
+from tano.modules.audit.application import AuditEvent, AuditSink, AuditWriter, emit
 from tano.modules.incidents.application.lifecycle import Analyst
 from tano.modules.playbooks.application.approvals import (
     APPROVAL_LIFETIME, Approval, ApprovalConflict, ApprovalDecision, ApprovalNotFound,
@@ -51,6 +52,10 @@ approvals = Table(
     ),
 )
 view_columns = tuple(approvals.c[field] for field in Approval.model_fields)
+
+
+class SimulatorWriteUnavailable(ExecutionStorageUnavailable):
+    """The simulator transaction was rolled back."""
 
 
 response_actions = Table(
@@ -101,7 +106,9 @@ def _approval(connection: Connection, approval_id: UUID, *, lock: bool) -> Appro
     return approval
 
 
-def create_approval(engine: Engine, incident_id: UUID, actor: str, trace: UUID) -> ApprovalView:
+def create_approval(
+    engine: Engine, incident_id: UUID, actor: str, trace: UUID, *, audit: AuditWriter | None = None,
+) -> ApprovalView:
     try:
         with engine.begin() as connection:
             version = _incident_version(connection, incident_id, lock=True)
@@ -119,6 +126,8 @@ def create_approval(engine: Engine, incident_id: UUID, actor: str, trace: UUID) 
                 created_at=now,
                 expires_at=now + APPROVAL_LIFETIME,
             ).returning(*view_columns)).mappings().one()
+            emit(audit, connection, "analyst", actor, "approval.request", "approval",
+                 row["id"], trace, "accepted")
             return ApprovalView(**row, status="pending")
     except SQLAlchemyError:
         raise ApprovalStorageUnavailable from None
@@ -137,6 +146,7 @@ def read_approval(engine: Engine, approval_id: UUID) -> ApprovalView:
 
 def decide_approval(
     engine: Engine, approval_id: UUID, request: ApprovalDecision, actor: str, trace: UUID,
+    *, audit: AuditWriter | None = None,
 ) -> ApprovalView:
     try:
         with engine.begin() as connection:
@@ -149,6 +159,8 @@ def decide_approval(
             row = connection.execute(approvals.update().where(approvals.c.id == approval_id).values(
                 decision=request.decision, decided_by=actor, decided_at=now, decision_correlation_id=trace,
             ).returning(*view_columns)).mappings().one()
+            emit(audit, connection, "analyst", actor, "approval.decide", "approval",
+                 approval_id, trace, request.decision)
             return ApprovalView(**row, status=request.decision)
     except SQLAlchemyError:
         raise ApprovalStorageUnavailable from None
@@ -163,15 +175,24 @@ def execute_simulation(
     *,
     enabled: bool,
     authorized_approvers: Set[str],
+    audit: AuditWriter | None = None,
+    audit_failure: AuditSink | None = None,
 ) -> SimulationExecution:
     require_execution_access(actor, enabled)
     try:
         with engine.begin() as connection:
-            execution = _execute_once(connection, approval_id, request, actor.id, trace, authorized_approvers)
+            execution = _execute_once(connection, approval_id, request, actor.id, trace, authorized_approvers, audit)
         if execution.verification_checked_at is not None:
             return execution
         with engine.begin() as connection:
-            return _verify_once(connection, execution.id)
+            return _verify_once(connection, execution.id, audit)
+    except SimulatorWriteUnavailable:
+        if audit_failure is not None:
+            audit_failure(AuditEvent(
+                actor_type="service", actor_id="lab-simulator", action="tool.simulator_write",
+                resource_type="approval", resource_id=approval_id, correlation_id=trace, outcome="failed",
+            ))
+        raise ExecutionStorageUnavailable from None
     except SQLAlchemyError:
         raise ExecutionStorageUnavailable from None
 
@@ -183,6 +204,7 @@ def _execute_once(
     actor: str,
     trace: UUID,
     authorized_approvers: Set[str],
+    audit: AuditWriter | None,
 ) -> SimulationExecution:
     approval = _approval(connection, approval_id, lock=True)
     incident_id = approval.binding.preconditions.incident_id
@@ -198,6 +220,8 @@ def _execute_once(
             raise ExecutionConflict("simulation_already_contained")
         if previous["status"] != "succeeded":
             raise ExecutionConflict("simulation_outcome_unconfirmed")
+        emit(audit, connection, "analyst", actor, "response.execute", "execution",
+             previous["id"], trace, "replayed")
         return SimulationExecution.model_validate(previous)
 
     execution_id = uuid4()
@@ -205,16 +229,23 @@ def _execute_once(
         id=execution_id, approval_id=approval_id, incident_id=incident_id, executed_by=actor,
         correlation_id=trace, status="running", verification_status="unavailable", created_at=now,
     ))
-    contain_demo_session(connection, incident_id, execution_id)
+    try:
+        contain_demo_session(connection, incident_id, execution_id)
+    except SQLAlchemyError:
+        raise SimulatorWriteUnavailable from None
     outcome = connection.execute(response_actions.update().where(
         response_actions.c.id == execution_id,
     ).values(
         status="succeeded", finished_at=func.greatest(response_actions.c.created_at, func.clock_timestamp()),
     ).returning(*response_actions.c)).mappings().one()
+    emit(audit, connection, "service", "lab-simulator", "tool.simulator_write", "execution",
+         execution_id, trace, "succeeded")
+    emit(audit, connection, "analyst", actor, "response.execute", "execution",
+         execution_id, trace, "succeeded")
     return SimulationExecution.model_validate(outcome)
 
 
-def _verify_once(connection: Connection, execution_id: UUID) -> SimulationExecution:
+def _verify_once(connection: Connection, execution_id: UUID, audit: AuditWriter | None) -> SimulationExecution:
     row = connection.execute(select(response_actions).where(
         response_actions.c.id == execution_id,
     ).with_for_update()).mappings().one()
@@ -236,4 +267,8 @@ def _verify_once(connection: Connection, execution_id: UUID) -> SimulationExecut
         verification_status=status,
         verification_checked_at=func.greatest(response_actions.c.finished_at, func.clock_timestamp()),
     ).returning(*response_actions.c)).mappings().one()
+    emit(audit, connection, "service", "lab-simulator", "tool.simulator_read", "execution",
+         execution.id, execution.correlation_id, status)
+    emit(audit, connection, "service", "lab-simulator", "response.verify", "execution",
+         execution.id, execution.correlation_id, status)
     return SimulationExecution.model_validate(outcome)

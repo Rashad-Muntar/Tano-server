@@ -9,6 +9,8 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 from tano.messaging import create_broker, enqueue_event, enqueue_investigation
+from tano.modules.audit.postgres import append_event, persist_denial, read_events
+from tano.modules.audit.routes import audit_router
 from tano.modules.incidents.api.credentials import load_analysts
 from tano.modules.incidents.api.routes import incident_router
 from tano.modules.incidents.infrastructure.postgres import mutate_incident
@@ -63,10 +65,10 @@ def configure_ingestion(app: FastAPI) -> None:
     broker = create_broker()
     write_event = partial(
         ingest_and_schedule,
-        write_event=partial(store_event, engine),
+        write_event=partial(store_event, engine, audit=append_event),
         schedule=partial(enqueue_event, broker),
     )
-    app.include_router(wazuh_router(token, write_event))
+    app.include_router(wazuh_router(token, write_event, partial(persist_denial, engine)))
 
 
 def configure_incidents(app: FastAPI) -> None:
@@ -81,18 +83,24 @@ def configure_incidents(app: FastAPI) -> None:
     wazuh_token = Path(wazuh_file).read_bytes().strip() if wazuh_file else None
     registry = load_analysts(analyst_file, wazuh_token)
     engine = database_engine(url_file)
-    app.include_router(incident_router(registry, partial(mutate_incident, engine)))
+    audit_denial = partial(persist_denial, engine)
+    app.include_router(audit_router(registry.authenticate, partial(read_events, engine), audit_denial))
+    app.include_router(incident_router(registry, partial(mutate_incident, engine, audit=append_event), audit_denial))
     app.include_router(approval_router(
-        registry.authenticate, partial(create_approval, engine), partial(read_approval, engine),
-        partial(decide_approval, engine),
+        registry.authenticate, partial(create_approval, engine, audit=append_event), partial(read_approval, engine),
+        partial(decide_approval, engine, audit=append_event),
         partial(
             execute_simulation, engine,
             enabled=os.getenv("TANO_SIMULATION_EXECUTION_ENABLED") == "true",
             authorized_approvers=registry.ids_with_permission("approval:decide"),
+            audit=append_event,
+            audit_failure=audit_denial,
         ),
+        audit_denial,
     ))
     broker = create_broker()
     app.include_router(investigation_router(
-        registry.authenticate, partial(start_investigation, engine),
+        registry.authenticate, partial(start_investigation, engine, audit=append_event),
         partial(read_investigation, engine), partial(enqueue_investigation, broker),
+        audit_denial,
     ))

@@ -1,6 +1,5 @@
 import logging
 import os
-from functools import partial
 from uuid import UUID
 
 from sqlalchemy.exc import OperationalError
@@ -9,8 +8,9 @@ from tano.bootstrap import database_engine
 from tano.messaging import DETECT_EVENT_TASK, INVESTIGATE_TASK, create_broker
 from tano.modules.agents.triage.agent import TriageFailed
 from tano.modules.agents.triage.ollama import infer
+from tano.modules.audit.postgres import append_event
 from tano.modules.investigation.application.workflow import run_triage
-from tano.modules.investigation.infrastructure.postgres import claim_investigation, finish_investigation
+from tano.modules.investigation.infrastructure.postgres import audit_model_use, claim_investigation, finish_investigation
 from tano.processing import process_event
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ engine = database_engine(os.environ["TANO_DATABASE_URL_FILE"])
 def detect_event(task, event_id: str) -> None:
     identity = UUID(event_id)
     try:
-        outcome = process_event(engine, identity)
+        outcome = process_event(engine, identity, audit=append_event)
     except OperationalError:
         logger.warning("Detection database unavailable event_id=%s", identity)
         raise task.retry(countdown=2) from None
@@ -35,19 +35,30 @@ def detect_event(task, event_id: str) -> None:
 def investigate(task, investigation_id: str) -> None:
     identity = UUID(investigation_id)
     try:
-        evidence = claim_investigation(engine, identity)
+        evidence = claim_investigation(engine, identity, audit=append_event)
         if evidence is None:
             return
+
+        def infer_for_run(selected, priority):
+            audit_model_use(engine, identity, "started", append_event)
+            try:
+                model_result = infer(os.getenv("TANO_OLLAMA_URL", ""), selected, priority)
+            except Exception:
+                audit_model_use(engine, identity, "failed", append_event)
+                raise
+            audit_model_use(engine, identity, "succeeded", append_event)
+            return model_result
+
         try:
-            result = run_triage(evidence, partial(infer, os.getenv("TANO_OLLAMA_URL", "")))
+            result = run_triage(evidence, infer_for_run)
         except TriageFailed as exc:
-            finish_investigation(engine, identity, error=str(exc))
+            finish_investigation(engine, identity, error=str(exc), audit=append_event)
             logger.warning("Triage failed investigation_id=%s reason=%s", identity, str(exc))
         except Exception:
-            finish_investigation(engine, identity, error="triage_failed")
+            finish_investigation(engine, identity, error="triage_failed", audit=append_event)
             logger.error("Triage failed investigation_id=%s", identity)
         else:
-            finish_investigation(engine, identity, result=result)
+            finish_investigation(engine, identity, result=result, audit=append_event)
             logger.info("Triage completed investigation_id=%s", identity)
     except OperationalError:
         logger.warning("Triage database unavailable investigation_id=%s", identity)
