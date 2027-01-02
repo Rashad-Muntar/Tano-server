@@ -41,6 +41,10 @@ The Docker build and Compose validation passed. Unit, contract, and evaluation s
 
 The acceptance run mounted the new evaluation directory read-only into the baseline image. The command above includes it automatically after building this branch.
 
+## Follow-up
+
+The [remaining release checks](remaining-release-checks.md) record the expanded labelled cases, isolated clean install, sustained load, and threat-model review. The list below records the gaps at the original acceptance run.
+
 ## Still missing
 
 - A larger, independently labelled corpus with varied benign and suspicious activity and multiple endpoint configurations. This run used one live Windows endpoint and a four-case designed baseline.
