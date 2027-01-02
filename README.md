@@ -11,3 +11,5 @@ uv run --locked uvicorn tano.main:app --app-dir src --host 127.0.0.1 --port 8001
 Run the health endpoint tests with `uv run --locked pytest`.
 
 For the authenticated Wazuh webhook, PostgreSQL setup and live replay check, see the [Wazuh ingestion runbook](docs/runbooks/wazuh-ingestion.md).
+
+For optional Prometheus, Grafana, and lab Langfuse setup, see the [observability runbook](docs/runbooks/observability.md).

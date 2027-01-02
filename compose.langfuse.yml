@@ -1,0 +1,10 @@
+services:
+  worker:
+    environment:
+      TANO_LANGFUSE_SETTINGS_FILE: /run/secrets/langfuse_settings
+    secrets:
+      - langfuse_settings
+
+secrets:
+  langfuse_settings:
+    file: .secrets/langfuse.json

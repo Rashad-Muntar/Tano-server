@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 30s
+  scrape_timeout: 15s
+
+scrape_configs:
+  - job_name: tano
+    metrics_path: /metrics
+    authorization:
+      credentials_file: /run/secrets/metrics_token
+    follow_redirects: false
+    static_configs:
+      - targets: ["api:8000"]

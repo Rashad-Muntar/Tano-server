@@ -1,0 +1,49 @@
+{
+  "uid": "tano-lab",
+  "title": "Tano lab",
+  "schemaVersion": 39,
+  "time": {"from": "now-3h", "to": "now"},
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Dependency reachability",
+      "datasource": {"type": "prometheus", "uid": "tano-prometheus"},
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "expr": "up{job=\"tano\"}", "legendFormat": "Metrics endpoint"},
+        {"refId": "B", "expr": "tano_postgres_reachable", "legendFormat": "PostgreSQL"},
+        {"refId": "C", "expr": "tano_redis_reachable", "legendFormat": "Redis"}
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Detection queue depth",
+      "datasource": {"type": "prometheus", "uid": "tano-prometheus"},
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [{"refId": "A", "expr": "tano_detection_queue_depth"}]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Most recent ingestion lag and generation duration",
+      "datasource": {"type": "prometheus", "uid": "tano-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "expr": "tano_ingestion_lag_seconds", "legendFormat": "Ingestion lag"},
+        {"refId": "B", "expr": "tano_last_model_duration_seconds", "legendFormat": "Model duration"}
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Failed investigations in the last 24 hours",
+      "datasource": {"type": "prometheus", "uid": "tano-prometheus"},
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "targets": [{"refId": "A", "expr": "tano_investigations_failed_24h"}]
+    }
+  ]
+}
