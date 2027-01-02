@@ -1,0 +1,2 @@
+docker/wazuh/custom-tano text eol=lf
+docker/postgres/*.sh text eol=lf

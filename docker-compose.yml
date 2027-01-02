@@ -1,0 +1,86 @@
+name: tano-ingestion
+
+x-app: &app
+  image: tano-ingestion-app
+  build:
+    context: .
+    dockerfile: docker/app/Dockerfile
+
+services:
+  db:
+    image: postgres:17.11-alpine@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73
+    environment:
+      POSTGRES_USER: tano
+      POSTGRES_DB: tano
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+      - ingest_password
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./docker/postgres/01-ingest-role.sh:/docker-entrypoint-initdb.d/01-ingest-role.sh:ro
+    networks:
+      - storage
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tano", "-d", "tano", "-h", "127.0.0.1"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  migrate:
+    <<: *app
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TANO_DATABASE_URL_FILE: /run/secrets/migration_url
+    secrets:
+      - migration_url
+    command: [".venv/bin/alembic", "upgrade", "head"]
+    networks:
+      - storage
+
+  api:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      TANO_DATABASE_URL_FILE: /run/secrets/database_url
+      TANO_WAZUH_TOKEN_FILE: /run/secrets/wazuh_token
+    secrets:
+      - database_url
+      - wazuh_token
+    command: [".venv/bin/uvicorn", "tano.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    networks:
+      storage:
+      webhook:
+        aliases:
+          - tano-webhook
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+secrets:
+  postgres_password:
+    file: .secrets/postgres-password
+  ingest_password:
+    file: .secrets/ingest-password
+  migration_url:
+    file: .secrets/migration-url
+  database_url:
+    file: .secrets/database-url
+  wazuh_token:
+    file: .secrets/wazuh-token
+
+networks:
+  storage:
+    internal: true
+  webhook:
+    name: tano-ingestion-webhook
+    internal: true
+
+volumes:
+  database:
