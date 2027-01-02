@@ -1,16 +1,17 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    Column, DateTime, Engine, Integer, LargeBinary, MetaData, String, Table,
-    UniqueConstraint, Uuid, func, select,
+    CheckConstraint, Column, Connection, DateTime, Engine, ForeignKey, Integer,
+    LargeBinary, String, Table, UniqueConstraint, Uuid, func, select, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import SQLAlchemyError
 
+from tano.infrastructure.database import metadata
 from tano.modules.ingestion.application.ingest import EventStorageUnavailable, IngestionReceipt
+from tano.modules.ingestion.application.processing import DetectionEvent
 from tano.modules.ingestion.domain.events import SecurityEvent
 
-metadata = MetaData()
 security_events = Table(
     "security_events",
     metadata,
@@ -27,6 +28,14 @@ security_events = Table(
     Column("normalized_fields", JSONB, nullable=False),
     Column("raw_payload", LargeBinary, nullable=False),
     UniqueConstraint("source", "source_event_id", name="uq_security_events_source_identity"),
+)
+event_processing = Table(
+    "event_processing",
+    metadata,
+    Column("event_id", Uuid, ForeignKey("security_events.id"), primary_key=True),
+    Column("outcome", String(16), server_default=text("'pending'"), nullable=False),
+    Column("processed_at", DateTime(timezone=True)),
+    CheckConstraint("outcome IN ('pending', 'ignored', 'matched')", name="ck_event_processing_outcome"),
 )
 
 
@@ -54,6 +63,7 @@ def store_event(engine: Engine, event: SecurityEvent, raw: bytes) -> IngestionRe
         with engine.begin() as connection:
             event_id = connection.execute(statement).scalar_one_or_none()
             if event_id is not None:
+                connection.execute(event_processing.insert().values(event_id=event_id).inline())
                 return IngestionReceipt(event_id=event_id, created=True)
 
             # Under READ COMMITTED, this statement sees the transaction that won the insert.
@@ -66,3 +76,38 @@ def store_event(engine: Engine, event: SecurityEvent, raw: bytes) -> IngestionRe
             return IngestionReceipt(event_id=existing_id, created=False)
     except SQLAlchemyError:
         raise EventStorageUnavailable from None
+
+
+def pending_event(connection: Connection, event_id: UUID) -> DetectionEvent | None:
+    pending = connection.execute(
+        select(event_processing.c.event_id)
+        .where(event_processing.c.event_id == event_id, event_processing.c.outcome == "pending")
+        .with_for_update()
+    ).scalar_one_or_none()
+    if pending is None:
+        return None
+
+    row = connection.execute(
+        select(
+            security_events.c.source,
+            security_events.c.asset_id,
+            security_events.c.occurred_at,
+            security_events.c.severity,
+            security_events.c.normalized_fields,
+        ).where(security_events.c.id == event_id)
+    ).one()
+    return DetectionEvent(
+        source=row.source,
+        asset_id=row.asset_id,
+        occurred_at=row.occurred_at,
+        severity=row.severity,
+        rule_id=row.normalized_fields.get("rule_id"),
+    )
+
+
+def finish_event(connection: Connection, event_id: UUID, outcome: str) -> None:
+    connection.execute(
+        event_processing.update()
+        .where(event_processing.c.event_id == event_id)
+        .values(outcome=outcome, processed_at=func.now())
+    )

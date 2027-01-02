@@ -16,3 +16,20 @@ EventWriter = Callable[[SecurityEvent, bytes], IngestionReceipt]
 
 class EventStorageUnavailable(Exception):
     """The event transaction could not be confirmed."""
+
+
+class EventQueueUnavailable(Exception):
+    """The alert is stored but scheduling could not be confirmed."""
+
+
+def ingest_and_schedule(
+    event: SecurityEvent,
+    raw: bytes,
+    *,
+    write_event: EventWriter,
+    schedule: Callable[[UUID], None],
+) -> IngestionReceipt:
+    receipt = write_event(event, raw)
+    # A duplicate can recover a failed handoff. The worker checks durable processing state.
+    schedule(receipt.event_id)
+    return receipt

@@ -27,6 +27,21 @@ services:
       timeout: 3s
       retries: 15
 
+  broker:
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: ["redis-server", "/run/secrets/redis_config"]
+    secrets:
+      - redis_config
+    volumes:
+      - broker-data:/data
+    networks:
+      - jobs
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q NOAUTH"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
   migrate:
     <<: *app
     depends_on:
@@ -34,9 +49,11 @@ services:
         condition: service_healthy
     environment:
       TANO_DATABASE_URL_FILE: /run/secrets/migration_url
+      TANO_WORKER_PASSWORD_FILE: /run/secrets/worker_password
     secrets:
       - migration_url
-    command: [".venv/bin/alembic", "upgrade", "head"]
+      - worker_password
+    command: ["/bin/sh", "-ec", ".venv/bin/python -m tano.provision_worker && exec .venv/bin/alembic upgrade head"]
     networks:
       - storage
 
@@ -45,15 +62,20 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      broker:
+        condition: service_healthy
     environment:
       TANO_DATABASE_URL_FILE: /run/secrets/database_url
       TANO_WAZUH_TOKEN_FILE: /run/secrets/wazuh_token
+      TANO_BROKER_URL_FILE: /run/secrets/broker_url
     secrets:
       - database_url
       - wazuh_token
+      - broker_url
     command: [".venv/bin/uvicorn", "tano.main:app", "--host", "0.0.0.0", "--port", "8000"]
     networks:
       storage:
+      jobs:
       webhook:
         aliases:
           - tano-webhook
@@ -62,6 +84,24 @@ services:
       interval: 3s
       timeout: 3s
       retries: 15
+
+  worker:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      broker:
+        condition: service_healthy
+    environment:
+      TANO_DATABASE_URL_FILE: /run/secrets/worker_url
+      TANO_BROKER_URL_FILE: /run/secrets/broker_url
+    secrets:
+      - worker_url
+      - broker_url
+    command: [".venv/bin/celery", "-A", "tano.worker", "worker", "--pool=solo", "--concurrency=1", "--loglevel=INFO"]
+    networks:
+      - storage
+      - jobs
 
 secrets:
   postgres_password:
@@ -74,9 +114,19 @@ secrets:
     file: .secrets/database-url
   wazuh_token:
     file: .secrets/wazuh-token
+  worker_password:
+    file: .secrets/worker-password
+  worker_url:
+    file: .secrets/worker-url
+  broker_url:
+    file: .secrets/broker-url
+  redis_config:
+    file: .secrets/redis.conf
 
 networks:
   storage:
+    internal: true
+  jobs:
     internal: true
   webhook:
     name: tano-ingestion-webhook
@@ -84,3 +134,4 @@ networks:
 
 volumes:
   database:
+  broker-data:
