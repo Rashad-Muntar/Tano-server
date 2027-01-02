@@ -99,6 +99,12 @@ def test_scoped_roles_persist_one_run_and_report_with_four_stored_evidence_rows(
         assert timeline["contradictions"] == []
         assessment = saved.report["risk_assessment"]
         cited_ids = [str(item.id) for item in evidence]
+        assert [fact["evidence_id"] for fact in saved.report["facts"]] == cited_ids
+        assert saved.report["inferences"][0]["support"] == "unverified"
+        assert all(set(item["evidence_ids"]) <= set(cited_ids) for item in saved.report["inferences"])
+        assert saved.report["uncertainties"][0]["status"] == "insufficient_evidence"
+        assert "Host impact" in saved.report["missing_information"]
+        assert "Collection time for one or more evidence records." not in saved.report["missing_information"]
         assert assessment["proposed_severity"] == event.severity
         assert assessment["severity_rationale"]["evidence_ids"] == cited_ids
         assert assessment["affected_assets"] == [

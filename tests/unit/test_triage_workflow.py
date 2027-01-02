@@ -6,6 +6,7 @@ import pytest
 from tano.modules.agents.triage.agent import Evidence, ModelResult, TriageFailed, TriageOutput
 from tano.modules.agents.triage import ollama
 from tano.modules.agents.triage.ollama import local_endpoint
+from tano.modules.investigation.application.report import assemble_report
 from tano.modules.investigation.application.workflow import run_triage
 
 
@@ -41,6 +42,49 @@ def test_workflow_uses_one_model_call_and_only_scoped_citations():
     risk = report["risk_assessment"]
     assert risk["proposed_severity"] == 5 and risk["confidence"] == "unknown"
     assert risk["severity_rationale"]["evidence_ids"] == [str(evidence.id)]
+    assert [item["kind"] for item in report["inferences"]] == [
+        "model_summary", "triage_priority", "proposed_severity",
+    ]
+    assert all(item["evidence_ids"] == [str(evidence.id)] for item in report["inferences"])
+    assert report["uncertainties"][0]["status"] == "insufficient_evidence"
+    assert report["uncertainties"][0]["evidence_ids"] == []
+    assert "Collection time for one or more evidence records." in report["missing_information"]
+    assert "Wazuh agent name for one or more selected alerts." in report["missing_information"]
+
+
+def test_model_claim_remains_unverified_and_timeline_conflict_is_cited():
+    evidence = Evidence(uuid4(), uuid4(), 1, {
+        "severity": 5, "rule_id": "100100",
+        "occurred_at": "2026-12-31T16:02:00Z", "collected_at": "2026-12-31T16:01:00Z",
+    })
+    output = example_output("E1").model_copy(update={"summary": "Host compromise was confirmed."})
+
+    report = run_triage((evidence,), lambda *_: ModelResult(output, 80, 42, 50)).report
+
+    assert report["summary"]["support"] == "unverified"
+    assert report["inferences"][0]["text"] == output.summary
+    assert report["inferences"][0]["support"] == "unverified"
+    assert "summary" not in report["facts"][0]
+    assert report["uncertainties"][1]["status"] == "unresolved"
+    assert report["uncertainties"][1]["evidence_ids"] == [str(evidence.id)]
+
+
+@pytest.mark.parametrize("section", ["log_analysis", "risk_assessment", "timeline"])
+def test_report_assembly_rejects_evidence_or_events_outside_scope(section):
+    evidence = Evidence(uuid4(), uuid4(), 1, {
+        "severity": 5, "rule_id": "100100", "occurred_at": "2026-12-31T16:01:00Z",
+    })
+    report = run_triage((evidence,), lambda *_: ModelResult(example_output("E1"), 80, 42, 50)).report
+    outsider = str(uuid4())
+    if section == "log_analysis":
+        report[section]["findings"][0]["evidence_ids"] = [outsider]
+    elif section == "risk_assessment":
+        report[section]["severity_rationale"]["evidence_ids"] = [outsider]
+    else:
+        report[section]["events"][0]["event_id"] = outsider
+
+    with pytest.raises(TriageFailed, match="invalid_evidence_reference"):
+        assemble_report((evidence,), report)
 
 
 def test_out_of_scope_model_reference_is_rejected():
