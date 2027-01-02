@@ -1,3 +1,4 @@
+from collections.abc import Set
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -9,11 +10,17 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
 from tano.infrastructure.database import metadata
+from tano.modules.incidents.application.lifecycle import Analyst
 from tano.modules.playbooks.application.approvals import (
     APPROVAL_LIFETIME, Approval, ApprovalConflict, ApprovalDecision, ApprovalNotFound,
     ApprovalPermissionDenied, ApprovalStorageUnavailable, ApprovalView, approval_status,
     require_pending, simulation_binding,
 )
+from tano.modules.playbooks.application.execution import (
+    ExecutionConflict, ExecutionRequest, ExecutionStorageUnavailable, SimulationExecution,
+    require_executable_approval, require_execution_access,
+)
+from tano.modules.playbooks.infrastructure.simulator import contain_demo_session
 
 
 approvals = Table(
@@ -46,6 +53,27 @@ approvals = Table(
 view_columns = tuple(approvals.c[field] for field in Approval.model_fields)
 
 
+response_actions = Table(
+    "response_actions",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("approval_id", Uuid, ForeignKey("approvals.id"), unique=True, nullable=False),
+    Column("incident_id", Uuid, ForeignKey("incidents.id"), unique=True, nullable=False),
+    Column("executed_by", String(64), nullable=False),
+    Column("correlation_id", Uuid, nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("verification_status", String(16), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True)),
+    CheckConstraint(
+        "(status = 'running' AND finished_at IS NULL) OR "
+        "(status = 'succeeded' AND finished_at IS NOT NULL AND finished_at >= created_at)",
+        name="ck_response_actions_status",
+    ),
+    CheckConstraint("verification_status = 'unavailable'", name="ck_response_actions_verification"),
+)
+
+
 def _incident_version(connection: Connection, incident_id: UUID, *, lock: bool) -> datetime | None:
     incidents = metadata.tables["incidents"]
     query = select(incidents.c.status, incidents.c.updated_at).where(incidents.c.id == incident_id)
@@ -56,11 +84,14 @@ def _incident_version(connection: Connection, incident_id: UUID, *, lock: bool) 
 
 
 def _approval(connection: Connection, approval_id: UUID, *, lock: bool) -> Approval:
-    query = select(*view_columns).where(approvals.c.id == approval_id)
+    query = select(*view_columns, approvals.c.incident_id).where(approvals.c.id == approval_id)
     row = connection.execute(query.with_for_update() if lock else query).mappings().one_or_none()
     if row is None:
         raise ApprovalNotFound
-    return Approval.model_validate(row)
+    approval = Approval.model_validate({column.key: row[column.key] for column in view_columns})
+    if approval.binding.preconditions.incident_id != row["incident_id"]:
+        raise ApprovalConflict("approval_invalidated")
+    return approval
 
 
 def create_approval(engine: Engine, incident_id: UUID, actor: str, trace: UUID) -> ApprovalView:
@@ -75,7 +106,7 @@ def create_approval(engine: Engine, incident_id: UUID, actor: str, trace: UUID) 
                 incident_id=incident_id,
                 binding=simulation_binding(incident_id, version).model_dump(mode="json"),
                 rationale="Review simulated account-session containment for this lab incident.",
-                expected_impact="Approval record only. The target and session are synthetic.",
+                expected_impact="Execution changes only this incident's synthetic demo session.",
                 requested_by=actor,
                 request_correlation_id=trace,
                 created_at=now,
@@ -114,3 +145,48 @@ def decide_approval(
             return ApprovalView(**row, status=request.decision)
     except SQLAlchemyError:
         raise ApprovalStorageUnavailable from None
+
+
+def execute_simulation(
+    engine: Engine,
+    approval_id: UUID,
+    request: ExecutionRequest,
+    actor: Analyst,
+    trace: UUID,
+    *,
+    enabled: bool,
+    authorized_approvers: Set[str],
+) -> SimulationExecution:
+    require_execution_access(actor, enabled)
+    try:
+        with engine.begin() as connection:
+            approval = _approval(connection, approval_id, lock=True)
+            incident_id = approval.binding.preconditions.incident_id
+            version = _incident_version(connection, incident_id, lock=True)
+            now = connection.scalar(select(func.clock_timestamp()))
+            require_executable_approval(approval, request, now, version, authorized_approvers)
+
+            previous = connection.execute(select(response_actions).where(
+                response_actions.c.incident_id == incident_id,
+            )).mappings().one_or_none()
+            if previous is not None:
+                if previous["approval_id"] != approval_id:
+                    raise ExecutionConflict("simulation_already_contained")
+                if previous["status"] != "succeeded":
+                    raise ExecutionConflict("simulation_outcome_unconfirmed")
+                return SimulationExecution.model_validate(previous)
+
+            execution_id = uuid4()
+            connection.execute(response_actions.insert().values(
+                id=execution_id, approval_id=approval_id, incident_id=incident_id, executed_by=actor.id,
+                correlation_id=trace, status="running", verification_status="unavailable", created_at=now,
+            ))
+            contain_demo_session(connection, incident_id, execution_id)
+            outcome = connection.execute(response_actions.update().where(
+                response_actions.c.id == execution_id,
+            ).values(
+                status="succeeded", finished_at=func.greatest(response_actions.c.created_at, func.clock_timestamp()),
+            ).returning(*response_actions.c)).mappings().one()
+            return SimulationExecution.model_validate(outcome)
+    except SQLAlchemyError:
+        raise ExecutionStorageUnavailable from None

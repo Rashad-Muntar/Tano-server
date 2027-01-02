@@ -71,6 +71,7 @@ services:
       TANO_WAZUH_TOKEN_FILE: /run/secrets/wazuh_token
       TANO_ANALYSTS_FILE: /run/secrets/analysts
       TANO_INCIDENT_DATABASE_URL_FILE: /run/secrets/incident_database_url
+      TANO_SIMULATION_EXECUTION_ENABLED: ${TANO_SIMULATION_EXECUTION_ENABLED:-false}
       TANO_BROKER_URL_FILE: /run/secrets/broker_url
     secrets:
       - database_url

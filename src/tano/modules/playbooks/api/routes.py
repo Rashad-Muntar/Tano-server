@@ -14,6 +14,10 @@ from tano.modules.playbooks.application.approvals import (
     ApprovalConflict, ApprovalDecision, ApprovalNotFound, ApprovalPermissionDenied,
     ApprovalStorageUnavailable, ApprovalView,
 )
+from tano.modules.playbooks.application.execution import (
+    ExecutionConflict, ExecutionPermissionDenied, ExecutionRequest, ExecutionStorageUnavailable,
+    SimulationExecution,
+)
 
 MAX_APPROVAL_BYTES = 4096
 logger = logging.getLogger(__name__)
@@ -24,16 +28,20 @@ def approval_router(
     create: Callable[[UUID, str, UUID], ApprovalView],
     read: Callable[[UUID], ApprovalView],
     decide: Callable[[UUID, ApprovalDecision, str, UUID], ApprovalView],
+    execute: Callable[[UUID, ExecutionRequest, Analyst, UUID], SimulationExecution],
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
 
     async def handle(
-        request: Request, resource_id: str, operation: Literal["create", "read", "decide"],
+        request: Request, resource_id: str, operation: Literal["create", "read", "decide", "execute"],
     ) -> JSONResponse:
         trace = uuid4()
         headers = {"X-Correlation-ID": str(trace)}
         actor = authenticate(request.headers.getlist("authorization"))
-        permission = "approval:request" if operation == "create" else "approval:decide"
+        permission = {
+            "create": "approval:request", "read": "approval:decide",
+            "decide": "approval:decide", "execute": "playbook:execute",
+        }[operation]
 
         def reject(status: int, error: str) -> JSONResponse:
             logger.warning(
@@ -48,13 +56,14 @@ def approval_router(
             headers["WWW-Authenticate"] = "Bearer"
             return reject(401, "unauthorized")
         if permission not in actor.permissions:
-            return reject(403, "approval_permission_denied")
+            error = "execution_permission_denied" if operation == "execute" else "approval_permission_denied"
+            return reject(403, error)
         try:
             identity = UUID(resource_id)
         except ValueError:
             return reject(422, "invalid_incident_id" if operation == "create" else "invalid_approval_id")
 
-        if operation == "decide":
+        if operation in ("decide", "execute"):
             media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if media_type != "application/json":
                 return reject(415, "unsupported_media_type")
@@ -75,20 +84,31 @@ def approval_router(
                 approval = await run_in_threadpool(create, identity, actor.id, trace)
             elif operation == "read":
                 approval = await run_in_threadpool(read, identity)
-            else:
+            elif operation == "decide":
                 try:
                     command = ApprovalDecision.model_validate_json(body)
                 except ValidationError:
                     return reject(422, "invalid_approval_decision")
                 approval = await run_in_threadpool(decide, identity, command, actor.id, trace)
+            else:
+                try:
+                    execution_request = ExecutionRequest.model_validate_json(body)
+                except ValidationError:
+                    return reject(422, "invalid_execution_request")
+                execution = await run_in_threadpool(execute, identity, execution_request, actor, trace)
+                return JSONResponse(execution.model_dump(mode="json"), headers=headers)
         except ApprovalPermissionDenied:
             return reject(403, "approval_permission_denied")
+        except ExecutionPermissionDenied as error:
+            return reject(403, error.code)
         except ApprovalNotFound:
             return reject(404, "incident_not_found" if operation == "create" else "approval_not_found")
-        except ApprovalConflict as error:
+        except (ApprovalConflict, ExecutionConflict) as error:
             return reject(409, error.code)
         except ApprovalStorageUnavailable:
             return reject(503, "approval_storage_unavailable")
+        except ExecutionStorageUnavailable:
+            return reject(503, "execution_storage_unavailable")
 
         status = 201 if operation == "create" else 200
         return JSONResponse(approval.model_dump(mode="json"), status_code=status, headers=headers)
@@ -104,5 +124,9 @@ def approval_router(
     @router.post("/approvals/{approval_id}/decision")
     async def record_decision(request: Request, approval_id: str) -> JSONResponse:
         return await handle(request, approval_id, "decide")
+
+    @router.post("/approvals/{approval_id}/execute")
+    async def run_simulator(request: Request, approval_id: str) -> JSONResponse:
+        return await handle(request, approval_id, "execute")
 
     return router
